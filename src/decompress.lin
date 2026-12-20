@@ -1,0 +1,637 @@
+//! RFC 8878 Zstandard frame inspection and full decompression engine.
+
+struct FrameDecoderState {
+	hasHuffman: Bool
+	huffman: HuffmanDecTable
+	hasLl: Bool
+	llTable: FseDecTable
+	hasOf: Bool
+	ofTable: FseDecTable
+	hasMl: Bool
+	mlTable: FseDecTable
+	rep1: I64
+	rep2: I64
+	rep3: I64
+}
+
+fun EmptyHuffmanTable() -> HuffmanDecTable {
+	HuffmanDecTable{ maxBits: 0; symbols: []; numBits: [] }
+}
+
+fun NewFrameDecoderState() -> FrameDecoderState {
+	FrameDecoderState{
+		hasHuffman: false
+		huffman: EmptyHuffmanTable()
+		hasLl: false
+		llTable: BuildRleFseDecTable(0)
+		hasOf: false
+		ofTable: BuildRleFseDecTable(0)
+		hasMl: false
+		mlTable: BuildRleFseDecTable(0)
+		rep1: 1
+		rep2: 4
+		rep3: 8
+	}
+}
+
+/// Inspects the frame header starting at byte offset `pos` in `data`.
+fun InspectFrameAt(data: List[U8], pos: I64) -> FrameInfo ! ZstdError {
+	if pos + 4 > data.Len() { return .Err(.UnexpectedEof("frame magic")) }
+	let magic = ReadLeU32(data, pos)
+	if magic & SKIPPABLE_MAGIC_MASK == SKIPPABLE_MAGIC_BASE {
+		if pos + 8 > data.Len() { return .Err(.UnexpectedEof("skippable frame size")) }
+		let skipSize = ReadLeU32(data, pos + 4) as I64
+		return .Ok(FrameInfo{
+			kind: .Skippable
+			magic: magic
+			headerSize: 8
+			windowSize: 0
+			singleSegment: false
+			hasContentSize: false
+			contentSize: 0
+			hasChecksum: false
+			dictionaryId: 0 as U32
+			skippableDataSize: skipSize
+		})
+	}
+
+	if magic != ZSTD_MAGIC { return .Err(.InvalidMagic(magic)) }
+
+	if pos + 5 > data.Len() {
+		return .Err(.UnexpectedEof("frame header descriptor"))
+	}
+
+	let fhd = data[pos + 4] as I64
+	let fcsFlag = fhd >> 6 & 3
+	let singleSegment = fhd >> 5 & 1 != 0
+	let reservedBit = fhd >> 3 & 1
+	if reservedBit != 0 { return .Err(.ReservedBitSet) }
+	let hasChecksum = fhd >> 2 & 1 != 0
+	let dictIdFlag = fhd & 3
+
+	var cur = pos + 5
+	var windowSize: I64 = 0
+
+	if !singleSegment {
+		if cur + 1 > data.Len() { return .Err(.UnexpectedEof("window descriptor")) }
+		let wd = data[cur] as I64
+		cur += 1
+		let exponent = wd >> 3
+		let mantissa = wd & 7
+		let windowBase = 1 << 10 + exponent
+		windowSize = windowBase + (windowBase >> 3) * mantissa
+	}
+
+	var dictId: U32 = 0 as U32
+	if dictIdFlag == 1 {
+		if cur + 1 > data.Len() { return .Err(.UnexpectedEof("1-byte dictionary ID")) }
+		dictId = data[cur] as U32
+		cur += 1
+	} else if dictIdFlag == 2 {
+		if cur + 2 > data.Len() { return .Err(.UnexpectedEof("2-byte dictionary ID")) }
+		dictId = ReadLeU16(data, cur) as U32
+		cur += 2
+	} else if dictIdFlag == 3 {
+		if cur + 4 > data.Len() { return .Err(.UnexpectedEof("4-byte dictionary ID")) }
+		dictId = ReadLeU32(data, cur)
+		cur += 4
+	}
+
+	var hasContentSize = false
+	var contentSize: I64 = 0
+	if fcsFlag == 0 {
+		if singleSegment {
+			if cur + 1 > data.Len() {
+				return .Err(.UnexpectedEof("1-byte frame content size"))
+			}
+			hasContentSize = true
+			contentSize = data[cur] as I64
+			cur += 1
+		}
+	} else if fcsFlag == 1 {
+		if cur + 2 > data.Len() {
+			return .Err(.UnexpectedEof("2-byte frame content size"))
+		}
+		hasContentSize = true
+		contentSize = ReadLeU16(data, cur) + 256
+		cur += 2
+	} else if fcsFlag == 2 {
+		if cur + 4 > data.Len() {
+			return .Err(.UnexpectedEof("4-byte frame content size"))
+		}
+		hasContentSize = true
+		contentSize = ReadLeU32(data, cur) as I64
+		cur += 4
+	} else {
+		if cur + 8 > data.Len() {
+			return .Err(.UnexpectedEof("8-byte frame content size"))
+		}
+		hasContentSize = true
+		let fcsU64 = ReadLeU64(data, cur)
+		if fcsU64 > 0x7FFFFFFFFFFFFFFF as U64 {
+			return .Err(.WindowSizeTooLarge(MAX_WINDOW_SIZE + 1))
+		}
+		contentSize = fcsU64 as I64
+		cur += 8
+	}
+
+	if singleSegment {
+		windowSize = contentSize
+	}
+
+	.Ok(FrameInfo{
+		kind: .Standard
+		magic: magic
+		headerSize: cur - pos
+		windowSize: windowSize
+		singleSegment: singleSegment
+		hasContentSize: hasContentSize
+		contentSize: contentSize
+		hasChecksum: hasChecksum
+		dictionaryId: dictId
+		skippableDataSize: 0
+	})
+}
+
+/// Inspects the first frame header in `data` without decompressing the payload.
+pub fun InspectFrame(data: List[U8]) -> FrameInfo ! ZstdError {
+	InspectFrameAt(data, 0)
+}
+
+fun LoadSequenceTable(data: List[U8], pos: I64, blockEnd: I64, mode: I64, maxSymbol: I64, maxLog: I64, hasPrev: Bool, prev: FseDecTable, predefined: FseDecTable) -> struct(FseDecTable, I64) ! ZstdError {
+	if mode == 0 {
+		return .Ok(.(predefined, pos))
+	} else if mode == 1 {
+		if pos >= blockEnd { return .Err(.UnexpectedEof("RLE sequence table symbol")) }
+		let sym = data[pos] as I64
+		if sym > maxSymbol {
+			return .Err(.CorruptFseTable("RLE symbol ${sym} exceeds max ${maxSymbol}"))
+		}
+		return .Ok(.(BuildRleFseDecTable(sym), pos + 1))
+	} else if mode == 2 {
+		let res = try DecodeFseTable(data, pos, blockEnd, maxSymbol, maxLog)
+		return .Ok(.(res.0, pos + res.1))
+	} else {
+		if !hasPrev {
+			return .Err(.CorruptSequences("repeat sequence table mode without previous table"))
+		}
+		return .Ok(.(prev, pos))
+	}
+}
+
+/// Decodes the literals section at `data[start..blockEnd]`.
+/// Returns `(literalsBytes, nextPos)`.
+def FrameDecoderState {
+	fun DecodeLiteralsSection(var self, data: List[U8], start: I64, blockEnd: I64, maxBlockSize: I64) -> struct(List[U8], I64) ! ZstdError {
+		if start >= blockEnd { return .Err(.UnexpectedEof("literals section header")) }
+		let b0 = data[start] as I64
+		let litType = b0 & 3
+		let sizeFormat = b0 >> 2 & 3
+
+		if litType == 0 || litType == 1 {
+			// Raw_Literals_Block (0) or RLE_Literals_Block (1)
+			var regenSize: I64 = 0
+			var headerBytes: I64 = 0
+			if sizeFormat == 0 || sizeFormat == 2 {
+				regenSize = b0 >> 3
+				headerBytes = 1
+			} else if sizeFormat == 1 {
+				if start + 2 > blockEnd {
+					return .Err(.UnexpectedEof("2-byte literals header"))
+				}
+				regenSize = b0 >> 4 | data[start + 1] as I64 << 4
+				headerBytes = 2
+			} else {
+				if start + 3 > blockEnd {
+					return .Err(.UnexpectedEof("3-byte literals header"))
+				}
+				regenSize = b0 >> 4 | data[start + 1] as I64 << 4 | data[start + 2] as I64 << 12
+				headerBytes = 3
+			}
+
+			if regenSize > maxBlockSize {
+				return .Err(.CorruptLiterals("literals size ${regenSize} exceeds max block size"))
+			}
+
+			let p = start + headerBytes
+			let lits: List[U8] = []
+			if litType == 0 {
+				if p + regenSize > blockEnd {
+					return .Err(.UnexpectedEof("raw literals payload"))
+				}
+				var i: I64 = 0
+				for i < regenSize {
+					lits.Push(data[p + i])
+					i += 1
+				}
+				return .Ok(.(lits, p + regenSize))
+			} else {
+				if p + 1 > blockEnd { return .Err(.UnexpectedEof("RLE literal byte")) }
+				let val = data[p]
+				var i: I64 = 0
+				for i < regenSize {
+					lits.Push(val)
+					i += 1
+				}
+				return .Ok(.(lits, p + 1))
+			}
+		}
+
+		// Compressed_Literals_Block (2) or Treeless_Literals_Block (3)
+		var regenSize: I64 = 0
+		var compSize: I64 = 0
+		var headerBytes: I64 = 0
+		var fourStreams = false
+
+		if sizeFormat == 0 || sizeFormat == 1 {
+			if start + 3 > blockEnd {
+				return .Err(.UnexpectedEof("3-byte compressed literals header"))
+			}
+			let v = b0 >> 4 | data[start + 1] as I64 << 4 | data[start + 2] as I64 << 12
+			regenSize = v & 0x3FF
+			compSize = v >> 10 & 0x3FF
+			headerBytes = 3
+			fourStreams = sizeFormat == 1
+		} else if sizeFormat == 2 {
+			if start + 4 > blockEnd {
+				return .Err(.UnexpectedEof("4-byte compressed literals header"))
+			}
+			let v = b0 >> 4 | data[start + 1] as I64 << 4 | data[start + 2] as I64 << 12 | data[start + 3] as I64 << 20
+			regenSize = v & 0x3FFF
+			compSize = v >> 14 & 0x3FFF
+			headerBytes = 4
+			fourStreams = true
+		} else {
+			if start + 5 > blockEnd {
+				return .Err(.UnexpectedEof("5-byte compressed literals header"))
+			}
+			let v0 = b0 as U64 >> 4 as U64 | data[start + 1] as U64 << 4 as U64 | data[start + 2] as U64 << 12 as U64 | data[start + 3] as U64 << 20 as U64 | data[start + 4] as U64 << 28 as U64
+			regenSize = (v0 & 0x3FFFF as U64) as I64
+			compSize = (v0 >> 18 as U64 & 0x3FFFF as U64) as I64
+			headerBytes = 5
+			fourStreams = true
+		}
+
+		if regenSize > maxBlockSize {
+			return .Err(.CorruptLiterals("compressed literals regenSize ${regenSize} exceeds max block size"))
+		}
+
+		let payloadStart = start + headerBytes
+		let payloadEnd = payloadStart + compSize
+		if payloadEnd > blockEnd {
+			return .Err(.UnexpectedEof("compressed literals payload"))
+		}
+
+		var streamStart = payloadStart
+		if litType == 2 {
+			let huffRes = try DecodeHuffmanTable(data, payloadStart, payloadEnd)
+			self.huffman = huffRes.0
+			self.hasHuffman = true
+			streamStart = payloadStart + huffRes.1
+		} else {
+			if !self.hasHuffman {
+				return .Err(.CorruptLiterals("treeless literals block without previous Huffman table"))
+			}
+		}
+
+		let lits: List[U8] = []
+		if fourStreams {
+			_ = try DecodeHuffman4Streams(self.huffman, data, streamStart, payloadEnd, regenSize, lits)
+		} else {
+			_ = try DecodeHuffmanStream(self.huffman, data, streamStart, payloadEnd, regenSize, lits)
+		}
+
+		.Ok(.(lits, payloadEnd))
+	}
+
+	/// Decodes and executes a compressed block `data[blockStart..blockEnd]`, appending to `output`.
+
+	fun DecodeCompressedBlock(var self, data: List[U8], blockStart: I64, blockEnd: I64, frameStartOut: I64, windowSize: I64, maxBlockSize: I64, maxOutputBytes: I64, output: List[U8]) -> Bool ! ZstdError {
+		let blockStartOut = output.Len()
+
+		// 1. Literals Section
+		let litRes = try self.DecodeLiteralsSection(data, blockStart, blockEnd, maxBlockSize)
+		let literals = litRes.0
+		var p = litRes.1
+
+		// 2. Sequences Section Header
+		if p >= blockEnd { return .Err(.UnexpectedEof("sequences count")) }
+		let b0 = data[p] as I64
+		p += 1
+		var numSeq: I64 = 0
+		if b0 == 0 {
+			numSeq = 0
+		} else if b0 < 128 {
+			numSeq = b0
+		} else if b0 < 255 {
+			if p >= blockEnd { return .Err(.UnexpectedEof("2-byte sequences count")) }
+			numSeq = (b0 - 128 << 8) + data[p] as I64
+			p += 1
+		} else {
+			if p + 2 > blockEnd { return .Err(.UnexpectedEof("3-byte sequences count")) }
+			numSeq = data[p] as I64 + (data[p + 1] as I64 << 8) + 0x7F00
+			p += 2
+		}
+
+		if numSeq == 0 {
+			if p != blockEnd {
+				return .Err(.CorruptSequences("trailing bytes after zero sequences"))
+			}
+			if output.Len() + literals.Len() > maxOutputBytes {
+				return .Err(.OutputLimitExceeded(output.Len() + literals.Len(), maxOutputBytes))
+			}
+			for b in literals {
+				output.Push(b)
+			}
+			return .Ok(true)
+		}
+
+		if p >= blockEnd {
+			return .Err(.UnexpectedEof("sequence compression modes byte"))
+		}
+		let modes = data[p] as I64
+		p += 1
+		if modes & 3 != 0 {
+			return .Err(.CorruptSequences("reserved sequence mode bits are non-zero"))
+		}
+		let llMode = modes >> 6 & 3
+		let ofMode = modes >> 4 & 3
+		let mlMode = modes >> 2 & 3
+
+		// Load LL, OF, ML tables in RFC 8878 §3.1.1.3.2 order
+		let llRes = try LoadSequenceTable(data, p, blockEnd, llMode, 35, 9, self.hasLl, self.llTable, PredefinedLlDecTable())
+		self.llTable = llRes.0
+		self.hasLl = true
+		p = llRes.1
+
+		let ofRes = try LoadSequenceTable(data, p, blockEnd, ofMode, 31, 8, self.hasOf, self.ofTable, PredefinedOfDecTable())
+		self.ofTable = ofRes.0
+		self.hasOf = true
+		p = ofRes.1
+
+		let mlRes = try LoadSequenceTable(data, p, blockEnd, mlMode, 52, 9, self.hasMl, self.mlTable, PredefinedMlDecTable())
+		self.mlTable = mlRes.0
+		self.hasMl = true
+		p = mlRes.1
+
+		// 3. Decode Sequence Bitstream & Execute Sequences
+		let llBase = LlBaseTable()
+		let llExtra = LlExtraBitsTable()
+		let mlBase = MlBaseTable()
+		let mlExtra = MlExtraBitsTable()
+
+		var br = try BackwardBitReader.New(data, p, blockEnd)
+		var llState = try br.ReadBits(self.llTable.accuracyLog)
+		var ofState = try br.ReadBits(self.ofTable.accuracyLog)
+		var mlState = try br.ReadBits(self.mlTable.accuracyLog)
+
+		var litPos: I64 = 0
+		var seqIdx: I64 = 0
+		for seqIdx < numSeq {
+			let llCode = self.llTable.symbols[llState]
+			let ofCode = self.ofTable.symbols[ofState]
+			let mlCode = self.mlTable.symbols[mlState]
+
+			// Extra bits read order per RFC 8878 §3.1.1.3.2.1: Offset, Match_Length, Literals_Length
+			let ofBitsVal = try br.ReadBits(ofCode)
+			let offsetVal = (1 << ofCode) + ofBitsVal
+
+			let mlBitsVal = try br.ReadBits(mlExtra[mlCode])
+			let matchLen = mlBase[mlCode] + mlBitsVal
+
+			let llBitsVal = try br.ReadBits(llExtra[llCode])
+			let litLen = llBase[llCode] + llBitsVal
+
+			// Update FSE states for next sequence in RFC 8878 order: LL, ML, OF
+			if seqIdx + 1 < numSeq {
+				let llNb = self.llTable.numBits[llState]
+				let llUpd = try br.ReadBits(llNb)
+				llState = self.llTable.baseline[llState] + llUpd
+
+				let mlNb = self.mlTable.numBits[mlState]
+				let mlUpd = try br.ReadBits(mlNb)
+				mlState = self.mlTable.baseline[mlState] + mlUpd
+
+				let ofNb = self.ofTable.numBits[ofState]
+				let ofUpd = try br.ReadBits(ofNb)
+				ofState = self.ofTable.baseline[ofState] + ofUpd
+			}
+
+			// Check literals bounds and output limits
+			if litPos + litLen > literals.Len() {
+				return .Err(.CorruptSequences("literals length ${litLen} exceeds remaining literals"))
+			}
+			let newBlockLen = output.Len() - blockStartOut + litLen + matchLen
+			if newBlockLen > maxBlockSize { return .Err(.BlockSizeExceeded(newBlockLen)) }
+			if output.Len() + litLen + matchLen > maxOutputBytes {
+				return .Err(.OutputLimitExceeded(output.Len() + litLen + matchLen, maxOutputBytes))
+			}
+
+			// Copy literals
+			var k: I64 = 0
+			for k < litLen {
+				output.Push(literals[litPos + k])
+				k += 1
+			}
+			litPos += litLen
+
+			// Resolve repeat offsets per RFC 8878 §3.1.1.5
+			var offset: I64 = 0
+			if offsetVal > 3 {
+				offset = offsetVal - 3
+				self.rep3 = self.rep2
+				self.rep2 = self.rep1
+				self.rep1 = offset
+			} else if litLen > 0 {
+				if offsetVal == 1 {
+					offset = self.rep1
+				} else if offsetVal == 2 {
+					offset = self.rep2
+					self.rep2 = self.rep1
+					self.rep1 = offset
+				} else {
+					offset = self.rep3
+					self.rep3 = self.rep2
+					self.rep2 = self.rep1
+					self.rep1 = offset
+				}
+			} else {
+				if offsetVal == 1 {
+					offset = self.rep2
+					self.rep2 = self.rep1
+					self.rep1 = offset
+				} else if offsetVal == 2 {
+					offset = self.rep3
+					self.rep3 = self.rep2
+					self.rep2 = self.rep1
+					self.rep1 = offset
+				} else {
+					offset = self.rep1 - 1
+					if offset <= 0 { return .Err(.InvalidOffset(offset)) }
+					self.rep3 = self.rep2
+					self.rep2 = self.rep1
+					self.rep1 = offset
+				}
+			}
+
+			let frameAvail = output.Len() - frameStartOut
+			if offset <= 0 || offset > frameAvail || offset > windowSize {
+				return .Err(.InvalidOffset(offset))
+			}
+
+			// Copy match bytes (byte-by-byte to support overlapping offset < matchLen matches)
+			var m: I64 = 0
+			for m < matchLen {
+				let srcIdx = output.Len() - offset
+				output.Push(output[srcIdx])
+				m += 1
+			}
+
+			seqIdx += 1
+		}
+
+		if br.BitsRemaining() != 0 {
+			return .Err(.CorruptSequences("sequence bitstream has ${br.BitsRemaining()} trailing bits"))
+		}
+
+		// Copy remaining trailing literals
+		let remLits = literals.Len() - litPos
+		if remLits > 0 {
+			let finalBlockLen = output.Len() - blockStartOut + remLits
+			if finalBlockLen > maxBlockSize {
+				return .Err(.BlockSizeExceeded(finalBlockLen))
+			}
+			if output.Len() + remLits > maxOutputBytes {
+				return .Err(.OutputLimitExceeded(output.Len() + remLits, maxOutputBytes))
+			}
+			var k: I64 = 0
+			for k < remLits {
+				output.Push(literals[litPos + k])
+				k += 1
+			}
+		}
+
+		.Ok(true)
+	}
+}
+
+/// Decompresses an RFC 8878 Zstandard stream (including concatenated and skippable frames)
+/// with a strict upper bound of `maxOutputBytes` uncompressed bytes.
+pub fun DecompressWithLimit(data: List[U8], maxOutputBytes: I64) -> List[U8] ! ZstdError {
+	if data.Len() == 0 { return .Err(.UnexpectedEof("empty input stream")) }
+	if maxOutputBytes < 0 { return .Err(.OutputLimitExceeded(0, maxOutputBytes)) }
+
+	let output: List[U8] = []
+	var pos: I64 = 0
+
+	for pos < data.Len() {
+		let info = try InspectFrameAt(data, pos)
+		match info.kind {
+			.Skippable => {
+				if info.skippableDataSize < 0 || pos + 8 + info.skippableDataSize > data.Len() {
+					return .Err(.UnexpectedEof("skippable frame payload"))
+				}
+				pos += 8 + info.skippableDataSize
+			}
+			.Standard => {
+				if info.dictionaryId != 0 as U32 {
+					return .Err(.UnsupportedDictionary(info.dictionaryId))
+				}
+				if info.windowSize > MAX_WINDOW_SIZE {
+					return .Err(.WindowSizeTooLarge(info.windowSize))
+				}
+				if info.hasContentSize && output.Len() + info.contentSize > maxOutputBytes {
+					return .Err(.OutputLimitExceeded(output.Len() + info.contentSize, maxOutputBytes))
+				}
+
+				let frameStartOut = output.Len()
+				let maxBlockSize = if info.windowSize < MAX_BLOCK_SIZE { info.windowSize } else { MAX_BLOCK_SIZE }
+				var state = NewFrameDecoderState()
+				pos += info.headerSize
+
+				var lastBlock = false
+				for !lastBlock {
+					if pos + 3 > data.Len() { return .Err(.UnexpectedEof("block header")) }
+					let bh = ReadLeU24(data, pos)
+					pos += 3
+					lastBlock = bh & 1 != 0
+					let blockType = bh >> 1 & 3
+					let blockSize = bh >> 3
+
+					if blockType == 0 {
+						// Raw_Block
+						if blockSize > maxBlockSize { return .Err(.BlockSizeExceeded(blockSize)) }
+						if pos + blockSize > data.Len() {
+							return .Err(.UnexpectedEof("raw block payload"))
+						}
+						if output.Len() + blockSize > maxOutputBytes {
+							return .Err(.OutputLimitExceeded(output.Len() + blockSize, maxOutputBytes))
+						}
+						var i: I64 = 0
+						for i < blockSize {
+							output.Push(data[pos + i])
+							i += 1
+						}
+						pos += blockSize
+					} else if blockType == 1 {
+						// RLE_Block
+						if blockSize > maxBlockSize { return .Err(.BlockSizeExceeded(blockSize)) }
+						if pos + 1 > data.Len() { return .Err(.UnexpectedEof("RLE block byte")) }
+						if output.Len() + blockSize > maxOutputBytes {
+							return .Err(.OutputLimitExceeded(output.Len() + blockSize, maxOutputBytes))
+						}
+						let val = data[pos]
+						pos += 1
+						var i: I64 = 0
+						for i < blockSize {
+							output.Push(val)
+							i += 1
+						}
+					} else if blockType == 2 {
+						// Compressed_Block
+						if blockSize > MAX_BLOCK_SIZE || blockSize > maxBlockSize {
+							return .Err(.BlockSizeExceeded(blockSize))
+						}
+						if pos + blockSize > data.Len() {
+							return .Err(.UnexpectedEof("compressed block payload"))
+						}
+						_ = try state.DecodeCompressedBlock(data, pos, pos + blockSize, frameStartOut, info.windowSize, maxBlockSize, maxOutputBytes, output)
+						pos += blockSize
+					} else {
+						return .Err(.ReservedBlockType)
+					}
+				}
+
+				let frameOutLen = output.Len() - frameStartOut
+				if info.hasContentSize && frameOutLen != info.contentSize {
+					return .Err(.ContentSizeMismatch(info.contentSize, frameOutLen))
+				}
+
+				if info.hasChecksum {
+					if pos + 4 > data.Len() {
+						return .Err(.UnexpectedEof("frame content checksum"))
+					}
+					let expectedCsum = ReadLeU32(data, pos)
+					pos += 4
+					let actualCsum = ContentChecksumRange(output, frameStartOut, output.Len())
+					if actualCsum != expectedCsum {
+						return .Err(.ChecksumMismatch(expectedCsum, actualCsum))
+					}
+				}
+			}
+		}
+	}
+
+	.Ok(output)
+}
+
+/// Decompresses an RFC 8878 Zstandard stream using the default output limit (128 MiB).
+pub fun Decompress(data: List[U8]) -> List[U8] ! ZstdError {
+	DecompressWithLimit(data, DEFAULT_MAX_OUTPUT_BYTES)
+}
+
+/// Decompresses an RFC 8878 Zstandard stream and returns the decoded bytes as a `String`.
+pub fun DecompressString(data: List[U8]) -> String ! ZstdError {
+	let bytes = try Decompress(data)
+	.Ok(BytesToString(bytes))
+}

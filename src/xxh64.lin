@@ -1,0 +1,100 @@
+//! Pure-Lin XXH64 hash implementation used for RFC 8878 Zstandard Content Checksum.
+
+const XXH_PRIME64_1: U64 = 0x9E3779B185EBCA87 as U64
+const XXH_PRIME64_2: U64 = 0xC2B2AE3D27D4EB4F as U64
+const XXH_PRIME64_3: U64 = 0x165667B19E3779F9 as U64
+const XXH_PRIME64_4: U64 = 0x85EBCA77C2B2AE63 as U64
+const XXH_PRIME64_5: U64 = 0x27D4EB2F165667C5 as U64
+
+fun XxhRotl64(x: U64, r: U64) -> U64 {
+	x << r | x >> 64 as U64 - r
+}
+
+fun XxhRound64(acc: U64, input: U64) -> U64 {
+	let a = acc + input * XXH_PRIME64_2
+	XxhRotl64(a, 31 as U64) * XXH_PRIME64_1
+}
+
+fun XxhMergeRound64(acc: U64, val: U64) -> U64 {
+	let v = XxhRound64(0 as U64, val)
+	(acc ^ v) * XXH_PRIME64_1 + XXH_PRIME64_4
+}
+
+/// Computes the 64-bit XXH64 digest over `data[start..endExclusive]` with the given `seed`.
+pub fun Xxh64RangeWithSeed(data: List[U8], start: I64, endExclusive: I64, seed: U64) -> U64 {
+	let len = endExclusive - start
+	var p = start
+	var h64: U64 = 0 as U64
+
+	if len >= 32 {
+		let limit = endExclusive - 32
+		var v1 = seed + XXH_PRIME64_1 + XXH_PRIME64_2
+		var v2 = seed + XXH_PRIME64_2
+		var v3 = seed
+		var v4 = seed - XXH_PRIME64_1
+
+		for p <= limit {
+			v1 = XxhRound64(v1, ReadLeU64(data, p))
+			v2 = XxhRound64(v2, ReadLeU64(data, p + 8))
+			v3 = XxhRound64(v3, ReadLeU64(data, p + 16))
+			v4 = XxhRound64(v4, ReadLeU64(data, p + 24))
+			p += 32
+		}
+
+		h64 = XxhRotl64(v1, 1 as U64) + XxhRotl64(v2, 7 as U64) + XxhRotl64(v3, 12 as U64) + XxhRotl64(v4, 18 as U64)
+		h64 = XxhMergeRound64(h64, v1)
+		h64 = XxhMergeRound64(h64, v2)
+		h64 = XxhMergeRound64(h64, v3)
+		h64 = XxhMergeRound64(h64, v4)
+	} else {
+		h64 = seed + XXH_PRIME64_5
+	}
+
+	h64 = h64 + len as U64
+
+	for p + 8 <= endExclusive {
+		let k1 = XxhRound64(0 as U64, ReadLeU64(data, p))
+		h64 = h64 ^ k1
+		h64 = XxhRotl64(h64, 27 as U64) * XXH_PRIME64_1 + XXH_PRIME64_4
+		p += 8
+	}
+
+	for p + 4 <= endExclusive {
+		h64 = h64 ^ ReadLeU32(data, p) as U64 * XXH_PRIME64_1
+		h64 = XxhRotl64(h64, 23 as U64) * XXH_PRIME64_2 + XXH_PRIME64_3
+		p += 4
+	}
+
+	for p < endExclusive {
+		h64 = h64 ^ data[p] as U64 * XXH_PRIME64_5
+		h64 = XxhRotl64(h64, 11 as U64) * XXH_PRIME64_1
+		p += 1
+	}
+
+	h64 = h64 ^ h64 >> 33 as U64
+	h64 = h64 * XXH_PRIME64_2
+	h64 = h64 ^ h64 >> 29 as U64
+	h64 = h64 * XXH_PRIME64_3
+	h64 = h64 ^ h64 >> 32 as U64
+	h64
+}
+
+/// Computes the 64-bit XXH64 digest over `data` with the given `seed`.
+pub fun Xxh64WithSeed(data: List[U8], seed: U64) -> U64 {
+	Xxh64RangeWithSeed(data, 0, data.Len(), seed)
+}
+
+/// Computes the 64-bit XXH64 digest over `data` with `seed = 0`.
+pub fun Xxh64(data: List[U8]) -> U64 {
+	Xxh64RangeWithSeed(data, 0, data.Len(), 0 as U64)
+}
+
+/// Computes the RFC 8878 32-bit Content Checksum (lower 32 bits of XXH64 with `seed = 0`).
+pub fun ContentChecksum(data: List[U8]) -> U32 {
+	(Xxh64(data) & 0xFFFFFFFF as U64) as U32
+}
+
+/// Computes the RFC 8878 32-bit Content Checksum over `data[start..endExclusive]`.
+pub fun ContentChecksumRange(data: List[U8], start: I64, endExclusive: I64) -> U32 {
+	(Xxh64RangeWithSeed(data, start, endExclusive, 0 as U64) & 0xFFFFFFFF as U64) as U32
+}

@@ -1,0 +1,583 @@
+//! RFC 8878 §4.2 Huffman weight decoding, table construction, decoding, and direct-weight encoding.
+
+const MAX_HUFFMAN_BITS: I64 = 11
+
+struct HuffmanDecTable {
+	maxBits: I64
+	symbols: List[U8]
+	numBits: List[I64]
+}
+
+/// Decodes a Huffman table description from `data[start..end]`.
+/// Returns `(HuffmanDecTable, bytesConsumed)`.
+fun DecodeHuffmanTable(data: List[U8], start: I64, end: I64) -> struct(HuffmanDecTable, I64) ! ZstdError {
+	if start >= end { return .Err(.UnexpectedEof("Huffman header byte")) }
+	let headerByte = data[start] as I64
+	let weights: List[I64] = []
+	var bytesConsumed: I64 = 0
+
+	if headerByte >= 128 {
+		// Direct 4-bit representation (RFC 8878 §4.2.1.2)
+		let numWeights = headerByte - 127
+		let payloadBytes = (numWeights + 1) / 2
+		if start + 1 + payloadBytes > end {
+			return .Err(.UnexpectedEof("direct Huffman weights"))
+		}
+		var i: I64 = 0
+		for i < numWeights {
+			let b = data[start + 1 + i / 2] as I64
+			let w = if i % 2 == 0 { b >> 4 & 0x0F } else { b & 0x0F }
+			if w > MAX_HUFFMAN_BITS {
+				return .Err(.CorruptHuffmanTable("direct weight ${w} exceeds ${MAX_HUFFMAN_BITS}"))
+			}
+			weights.Push(w)
+			i += 1
+		}
+		bytesConsumed = 1 + payloadBytes
+	} else {
+		// FSE-compressed Huffman weights (RFC 8878 §4.2.1.1)
+		let compSize = headerByte
+		if compSize == 0 || start + 1 + compSize > end {
+			return .Err(.CorruptHuffmanTable("invalid FSE-compressed weights size ${compSize}"))
+		}
+		let fseStart = start + 1
+		let fseEnd = start + 1 + compSize
+		let fseRes = try DecodeFseTable(data, fseStart, fseEnd, 12, 6)
+		let fse = fseRes.0
+		let fseHeaderBytes = fseRes.1
+		let streamStart = fseStart + fseHeaderBytes
+		if streamStart >= fseEnd {
+			return .Err(.CorruptHuffmanTable("empty FSE weights bitstream"))
+		}
+
+		var br = try BackwardBitReader.New(data, streamStart, fseEnd)
+		var state1 = try br.ReadBits(fse.accuracyLog)
+		var state2 = try br.ReadBits(fse.accuracyLog)
+
+		for true {
+			if weights.Len() >= 255 {
+				return .Err(.CorruptHuffmanTable("too many FSE-decoded Huffman weights"))
+			}
+			let sym1 = fse.symbols[state1]
+			if sym1 > MAX_HUFFMAN_BITS {
+				return .Err(.CorruptHuffmanTable("FSE weight ${sym1} exceeds ${MAX_HUFFMAN_BITS}"))
+			}
+			weights.Push(sym1)
+			let nb1 = fse.numBits[state1]
+			if br.BitsRemaining() < nb1 {
+				let sym2 = fse.symbols[state2]
+				if sym2 > MAX_HUFFMAN_BITS {
+					return .Err(.CorruptHuffmanTable("FSE weight ${sym2} exceeds ${MAX_HUFFMAN_BITS}"))
+				}
+				weights.Push(sym2)
+				break
+			}
+			let bits1 = try br.ReadBits(nb1)
+			state1 = fse.baseline[state1] + bits1
+
+			if weights.Len() >= 255 {
+				return .Err(.CorruptHuffmanTable("too many FSE-decoded Huffman weights"))
+			}
+			let sym2 = fse.symbols[state2]
+			if sym2 > MAX_HUFFMAN_BITS {
+				return .Err(.CorruptHuffmanTable("FSE weight ${sym2} exceeds ${MAX_HUFFMAN_BITS}"))
+			}
+			weights.Push(sym2)
+			let nb2 = fse.numBits[state2]
+			if br.BitsRemaining() < nb2 {
+				let sym1Final = fse.symbols[state1]
+				if sym1Final > MAX_HUFFMAN_BITS {
+					return .Err(.CorruptHuffmanTable("FSE weight ${sym1Final} exceeds ${MAX_HUFFMAN_BITS}"))
+				}
+				weights.Push(sym1Final)
+				break
+			}
+			let bits2 = try br.ReadBits(nb2)
+			state2 = fse.baseline[state2] + bits2
+		}
+
+		bytesConsumed = 1 + compSize
+	}
+
+	let table = try BuildHuffmanDecTable(weights)
+	.Ok(.(table, bytesConsumed))
+}
+
+/// Converts decoded Huffman weights (excluding the implicit last symbol) into a lookup table.
+fun BuildHuffmanDecTable(weights: List[I64]) -> HuffmanDecTable ! ZstdError {
+	if weights.Len() == 0 || weights.Len() > 255 {
+		return .Err(.CorruptHuffmanTable("invalid weight count ${weights.Len()}"))
+	}
+
+	var weightSum: I64 = 0
+	var i: I64 = 0
+	for i < weights.Len() {
+		let w = weights[i]
+		if w > 0 {
+			weightSum += 1 << w - 1
+		}
+		i += 1
+	}
+
+	if weightSum == 0 { return .Err(.CorruptHuffmanTable("weight sum is zero")) }
+
+	let maxBits = HighBit(weightSum) + 1
+	if maxBits > MAX_HUFFMAN_BITS {
+		return .Err(.CorruptHuffmanTable("Huffman maxBits ${maxBits} exceeds ${MAX_HUFFMAN_BITS}"))
+	}
+
+	let totalWeight = 1 << maxBits
+	let leftOver = totalWeight - weightSum
+	if leftOver <= 0 || leftOver & leftOver - 1 != 0 {
+		return .Err(.CorruptHuffmanTable("last Huffman weight is not a power of 2"))
+	}
+	let lastWeight = HighBit(leftOver) + 1
+	weights.Push(lastWeight)
+
+	let rankCount: List[I64] = []
+	let rankIdx: List[I64] = []
+	var w: I64 = 0
+	for w <= maxBits + 1 {
+		rankCount.Push(0)
+		rankIdx.Push(0)
+		w += 1
+	}
+
+	i = 0
+	for i < weights.Len() {
+		let wt = weights[i]
+		if wt > 0 {
+			if wt > maxBits { return .Err(.CorruptHuffmanTable("weight exceeds maxBits")) }
+			rankCount[wt] = rankCount[wt] + 1
+		}
+		i += 1
+	}
+
+	rankIdx[1] = 0
+	w = 1
+	for w <= maxBits {
+		rankIdx[w + 1] = rankIdx[w] + (rankCount[w] << w - 1)
+		w += 1
+	}
+
+	if rankIdx[maxBits + 1] != totalWeight {
+		return .Err(.CorruptHuffmanTable("Huffman canonical table sum mismatch"))
+	}
+
+	let tableSyms: List[U8] = []
+	let tableBits: List[I64] = []
+	var t: I64 = 0
+	for t < totalWeight {
+		tableSyms.Push(0 as U8)
+		tableBits.Push(0)
+		t += 1
+	}
+
+	var sym: I64 = 0
+	for sym < weights.Len() {
+		let wt = weights[sym]
+		if wt > 0 {
+			let nb = maxBits + 1 - wt
+			let span = 1 << wt - 1
+			let base = rankIdx[wt]
+			rankIdx[wt] = base + span
+			var k: I64 = 0
+			for k < span {
+				tableSyms[base + k] = sym as U8
+				tableBits[base + k] = nb
+				k += 1
+			}
+		}
+		sym += 1
+	}
+
+	.Ok(HuffmanDecTable{ maxBits: maxBits; symbols: tableSyms; numBits: tableBits })
+}
+
+/// Decodes a single Huffman backward bitstream into `out`, expecting exactly `expectedLen` bytes.
+fun DecodeHuffmanStream(table: HuffmanDecTable, data: List[U8], start: I64, end: I64, expectedLen: I64, out: List[U8]) -> Bool ! ZstdError {
+	var br = try BackwardBitReader.New(data, start, end)
+	let maxBits = table.maxBits
+	var produced: I64 = 0
+
+	for br.BitsRemaining() > 0 {
+		if produced >= expectedLen {
+			return .Err(.CorruptLiterals("Huffman stream exceeded expected regenerated size"))
+		}
+		let idx = br.PeekBitsZeroPadded(maxBits)
+		let nb = table.numBits[idx]
+		if nb <= 0 || nb > br.BitsRemaining() {
+			return .Err(.CorruptLiterals("Huffman bitstream truncated or invalid code"))
+		}
+		if !br.ConsumeBits(nb) {
+			return .Err(.CorruptLiterals("Huffman bitstream underflow"))
+		}
+		out.Push(table.symbols[idx])
+		produced += 1
+	}
+
+	if produced != expectedLen {
+		return .Err(.CorruptLiterals("Huffman stream produced ${produced} bytes, expected ${expectedLen}"))
+	}
+	.Ok(true)
+}
+
+/// Decodes a 4-stream Huffman literals payload (including the 6-byte jump table) into `out`.
+fun DecodeHuffman4Streams(table: HuffmanDecTable, data: List[U8], start: I64, end: I64, regenSize: I64, out: List[U8]) -> Bool ! ZstdError {
+	if start + 6 > end {
+		return .Err(.UnexpectedEof("4-stream Huffman jump table"))
+	}
+	let s1Size = ReadLeU16(data, start)
+	let s2Size = ReadLeU16(data, start + 2)
+	let s3Size = ReadLeU16(data, start + 4)
+
+	let p1 = start + 6
+	let p2 = p1 + s1Size
+	let p3 = p2 + s2Size
+	let p4 = p3 + s3Size
+	if p4 > end {
+		return .Err(.CorruptLiterals("4-stream Huffman jump table exceeds compressed size"))
+	}
+
+	let segSize = (regenSize + 3) / 4
+	let seg4Size = regenSize - 3 * segSize
+	if seg4Size < 0 {
+		return .Err(.CorruptLiterals("invalid 4-stream regenerated size ${regenSize}"))
+	}
+
+	_ = try DecodeHuffmanStream(table, data, p1, p2, segSize, out)
+	_ = try DecodeHuffmanStream(table, data, p2, p3, segSize, out)
+	_ = try DecodeHuffmanStream(table, data, p3, p4, segSize, out)
+	_ = try DecodeHuffmanStream(table, data, p4, end, seg4Size, out)
+	.Ok(true)
+}
+
+// ============================================================================
+// Direct-Weight Huffman Literals Encoder (for RFC 8878 Compressor)
+// ============================================================================
+
+/// Builds canonical length-limited Huffman bit lengths (`<= maxBits`) via Kraft-adjusted tree.
+fun BuildLimitedBitLengths(freqs: List[I64], maxSym: I64, maxBits: I64) -> List[I64] {
+	let bitLens: List[I64] = []
+	let activeSyms: List[I64] = []
+	var i: I64 = 0
+	for i <= maxSym {
+		bitLens.Push(0)
+		if freqs[i] > 0 {
+			activeSyms.Push(i)
+		}
+		i += 1
+	}
+
+	let numActive = activeSyms.Len()
+	if numActive <= 1 {
+		if numActive == 1 {
+			bitLens[activeSyms[0]] = 1
+		}
+		return bitLens
+	}
+
+	// Build standard Huffman tree over active symbols using simple O(n^2) min-pair merging (n <= 129)
+	let nodeWeight: List[I64] = []
+	let nodeLeft: List[I64] = []
+	let nodeRight: List[I64] = []
+	let nodeActive: List[Bool] = []
+	let nodeSym: List[I64] = []
+
+	i = 0
+	for i < numActive {
+		let s = activeSyms[i]
+		nodeWeight.Push(freqs[s])
+		nodeLeft.Push(-1)
+		nodeRight.Push(-1)
+		nodeActive.Push(true)
+		nodeSym.Push(s)
+		i += 1
+	}
+
+	var remaining = numActive
+	for remaining > 1 {
+		var m1: I64 = -1
+		var m2: I64 = -1
+		var j: I64 = 0
+		for j < nodeWeight.Len() {
+			if nodeActive[j] {
+				if m1 < 0 || nodeWeight[j] < nodeWeight[m1] {
+					m2 = m1
+					m1 = j
+				} else if m2 < 0 || nodeWeight[j] < nodeWeight[m2] {
+					m2 = j
+				}
+			}
+			j += 1
+		}
+		nodeActive[m1] = false
+		nodeActive[m2] = false
+		nodeWeight.Push(nodeWeight[m1] + nodeWeight[m2])
+		nodeLeft.Push(m1)
+		nodeRight.Push(m2)
+		nodeActive.Push(true)
+		nodeSym.Push(-1)
+		remaining -= 1
+	}
+
+	// Compute depths iteratively from root
+	let root = nodeWeight.Len() - 1
+	let stackNode: List[I64] = [root]
+	let stackDepth: List[I64] = [0]
+	for stackNode.Len() > 0 {
+		let last = stackNode.Len() - 1
+		let n = stackNode[last]
+		let d = stackDepth[last]
+		_ = stackNode.Pop()
+		_ = stackDepth.Pop()
+		if nodeSym[n] >= 0 {
+			bitLens[nodeSym[n]] = if d == 0 { 1 } else { d }
+		} else {
+			stackNode.Push(nodeLeft[n])
+			stackDepth.Push(d + 1)
+			stackNode.Push(nodeRight[n])
+			stackDepth.Push(d + 1)
+		}
+	}
+
+	// Clamp depths to maxBits and fix Kraft inequality (sum 2^(maxBits - len) == 2^maxBits)
+	var needsClamp = false
+	i = 0
+	for i < numActive {
+		let s = activeSyms[i]
+		if bitLens[s] > maxBits {
+			bitLens[s] = maxBits
+			needsClamp = true
+		}
+		i += 1
+	}
+
+	if needsClamp {
+		let target = 1 << maxBits
+		var kraft: I64 = 0
+		i = 0
+		for i < numActive {
+			kraft += 1 << maxBits - bitLens[activeSyms[i]]
+			i += 1
+		}
+
+		// While Kraft sum > target, lengthen the shortest code (preferring lower frequency)
+		for kraft > target {
+			var bestIdx: I64 = -1
+			var bestLen: I64 = maxBits
+			i = 0
+			for i < numActive {
+				let s = activeSyms[i]
+				let l = bitLens[s]
+				if l < maxBits {
+					if bestIdx < 0 || l < bestLen || l == bestLen && freqs[s] < freqs[activeSyms[bestIdx]] {
+						bestIdx = i
+						bestLen = l
+					}
+				}
+				i += 1
+			}
+			if bestIdx < 0 { break }
+			let s = activeSyms[bestIdx]
+			kraft -= 1 << maxBits - bitLens[s] - 1
+			bitLens[s] = bitLens[s] + 1
+		}
+
+		// While Kraft sum < target, shorten a code whose gain fits in (target - kraft)
+		for kraft < target {
+			let gap = target - kraft
+			var bestIdx: I64 = -1
+			i = 0
+			for i < numActive {
+				let s = activeSyms[i]
+				let l = bitLens[s]
+				if l > 1 {
+					let gain = 1 << maxBits - l
+					if gain <= gap {
+						if bestIdx < 0 || freqs[s] > freqs[activeSyms[bestIdx]] {
+							bestIdx = i
+						}
+					}
+				}
+				i += 1
+			}
+			if bestIdx < 0 { break }
+			let s = activeSyms[bestIdx]
+			kraft += 1 << maxBits - bitLens[s]
+			bitLens[s] = bitLens[s] - 1
+		}
+	}
+
+	bitLens
+}
+
+/// Attempts to Huffman-encode `literals` using RFC 8878 direct weights (when max byte <= 128).
+/// Returns `(true, headerAndStreamsPayload, isFourStream)` if strictly smaller than raw literals,
+/// otherwise `(false, [], false)`.
+fun TryEncodeHuffmanLiterals(literals: List[U8]) -> struct(Bool, List[U8], Bool) {
+	let n = literals.Len()
+	if n < 32 { return .(false, [], false) }
+
+	let freqs: List[I64] = []
+	var i: I64 = 0
+	for i < 256 {
+		freqs.Push(0)
+		i += 1
+	}
+
+	var maxSym: I64 = 0
+	var distinct: I64 = 0
+	i = 0
+	for i < n {
+		let b = literals[i] as I64
+		if freqs[b] == 0 {
+			distinct += 1
+		}
+		freqs[b] = freqs[b] + 1
+		if b > maxSym {
+			maxSym = b
+		}
+		i += 1
+	}
+
+	// Direct representation supports weights for symbols 0..127 plus 1 implicit symbol (maxSym <= 128)
+	if distinct < 2 || maxSym > 128 || maxSym == 0 { return .(false, [], false) }
+
+	let bitLens = BuildLimitedBitLengths(freqs, maxSym, MAX_HUFFMAN_BITS)
+
+	// Verify exact Kraft sum and compute maxBits
+	var actualMaxBits: I64 = 0
+	i = 0
+	for i <= maxSym {
+		if bitLens[i] > actualMaxBits {
+			actualMaxBits = bitLens[i]
+		}
+		i += 1
+	}
+	if actualMaxBits <= 0 || actualMaxBits > MAX_HUFFMAN_BITS {
+		return .(false, [], false)
+	}
+
+	let targetKraft = 1 << actualMaxBits
+	var kraftSum: I64 = 0
+	i = 0
+	for i <= maxSym {
+		if bitLens[i] > 0 {
+			kraftSum += 1 << actualMaxBits - bitLens[i]
+		}
+		i += 1
+	}
+	if kraftSum != targetKraft { return .(false, [], false) }
+
+	// Compute weights (0..maxSym) and canonical prefix codes matching BuildHuffmanDecTable
+	let weights: List[I64] = []
+	let rankCount: List[I64] = []
+	let rankCode: List[I64] = []
+	var w: I64 = 0
+	for w <= actualMaxBits + 1 {
+		rankCount.Push(0)
+		rankCode.Push(0)
+		w += 1
+	}
+
+	i = 0
+	for i <= maxSym {
+		let bl = bitLens[i]
+		if bl > 0 {
+			let wt = actualMaxBits + 1 - bl
+			weights.Push(wt)
+			rankCount[wt] = rankCount[wt] + 1
+		} else {
+			weights.Push(0)
+		}
+		i += 1
+	}
+
+	// Compute starting code value for each weight w (right-aligned to nbBits = actualMaxBits + 1 - w)
+	var baseIdx: I64 = 0
+	w = 1
+	for w <= actualMaxBits {
+		let shift = w - 1
+		rankCode[w] = baseIdx >> shift
+		baseIdx += rankCount[w] << shift
+		w += 1
+	}
+
+	let codes: List[I64] = []
+	i = 0
+	for i <= maxSym {
+		let wt = weights[i]
+		if wt > 0 {
+			codes.Push(rankCode[wt])
+			rankCode[wt] = rankCode[wt] + 1
+		} else {
+			codes.Push(0)
+		}
+		i += 1
+	}
+
+	// Build direct weight header: headerByte = 127 + numExplicitWeights, where numExplicitWeights = maxSym
+	let payload: List[U8] = []
+	let numExplicit = maxSym
+	payload.Push((127 + numExplicit) as U8)
+	i = 0
+	for i < numExplicit {
+		let hi = weights[i]
+		let lo = if i + 1 < numExplicit { weights[i + 1] } else { 0 }
+		payload.Push(((hi & 0x0F) << 4 | lo & 0x0F) as U8)
+		i += 2
+	}
+
+	// Encode streams: single stream if n < 1024, 4 streams if n >= 1024
+	if n < 1024 {
+		var bw = BackwardBitWriter.New()
+		var p = n - 1
+		for p >= 0 {
+			let b = literals[p] as I64
+			bw.WriteBits(codes[b], bitLens[b])
+			p -= 1
+		}
+		let stream = bw.Finish()
+		for b in stream {
+			payload.Push(b)
+		}
+		if payload.Len() + 4 >= n { return .(false, [], false) }
+		return .(true, payload, false)
+	}
+
+	// 4-stream encoding
+	let segSize = (n + 3) / 4
+	let segStarts: List[I64] = [0, segSize, segSize * 2, segSize * 3]
+	let segEnds: List[I64] = [segSize, segSize * 2, segSize * 3, n]
+	let streams: List[List[U8]] = []
+	var sIdx: I64 = 0
+	for sIdx < 4 {
+		var bw = BackwardBitWriter.New()
+		var p = segEnds[sIdx] - 1
+		let sStart = segStarts[sIdx]
+		for p >= sStart {
+			let b = literals[p] as I64
+			bw.WriteBits(codes[b], bitLens[b])
+			p -= 1
+		}
+		let st = bw.Finish()
+		if sIdx < 3 && st.Len() > 65535 { return .(false, [], false) }
+		streams.Push(st)
+		sIdx += 1
+	}
+
+	PushLeU16(payload, streams[0].Len())
+	PushLeU16(payload, streams[1].Len())
+	PushLeU16(payload, streams[2].Len())
+	sIdx = 0
+	for sIdx < 4 {
+		for b in streams[sIdx] {
+			payload.Push(b)
+		}
+		sIdx += 1
+	}
+
+	if payload.Len() + 6 >= n { return .(false, [], false) }
+	.(true, payload, true)
+}

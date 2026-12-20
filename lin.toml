@@ -1,0 +1,10 @@
+[package]
+name = "zstd-pure"
+version = "0.1.0"
+lin = ">=0.18.0"
+entry = "src"
+description = "Pure-Lin RFC 8878 Zstandard (zstd) compression and decompression library with XXH64 checksum support."
+description_zh = "纯 Lin 实现的 RFC 8878 Zstandard (zstd) 压缩与解压缩库，支持 XXH64 校验和。"
+license = "Apache-2.0"
+
+[dependencies]

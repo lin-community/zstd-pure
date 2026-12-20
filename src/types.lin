@@ -1,0 +1,219 @@
+//! Pure-Lin RFC 8878 Zstandard (zstd) compression and decompression library.
+
+/// RFC 8878 Zstandard frame magic number (`0xFD2FB528`, little-endian `28 B5 2F FD`).
+pub const ZSTD_MAGIC: U32 = 0xFD2FB528 as U32
+
+/// RFC 8878 skippable frame magic base (`0x184D2A50..0x184D2A5F`).
+pub const SKIPPABLE_MAGIC_BASE: U32 = 0x184D2A50 as U32
+
+/// Bitmask for matching RFC 8878 skippable frame magic numbers.
+pub const SKIPPABLE_MAGIC_MASK: U32 = 0xFFFFFFF0 as U32
+
+/// Maximum RFC 8878 Zstandard block size (128 KiB).
+pub const MAX_BLOCK_SIZE: I64 = 131072
+
+/// Default safety cap on decompressed output size for `Decompress` (128 MiB).
+pub const DEFAULT_MAX_OUTPUT_BYTES: I64 = 134217728
+
+/// Maximum allowed window size accepted by the decoder (128 MiB).
+pub const MAX_WINDOW_SIZE: I64 = 134217728
+
+/// Discriminator for Zstandard frame types.
+pub enum FrameKind {
+	Standard
+	Skippable
+}
+
+def FrameKind {
+	/// Returns a human-readable frame kind name.
+	pub fun Name(self) -> String {
+		match self {
+			.Standard => "Standard"
+			.Skippable => "Skippable"
+		}
+	}
+}
+
+def FrameKind: ToString {
+	pub fun ToString(self) -> String {
+		self.Name()
+	}
+}
+
+/// Parsed metadata from an RFC 8878 Zstandard or skippable frame header.
+pub struct FrameInfo {
+	pub kind: FrameKind
+	pub magic: U32
+	pub headerSize: I64
+	pub windowSize: I64
+	pub singleSegment: Bool
+	pub hasContentSize: Bool
+	pub contentSize: I64
+	pub hasChecksum: Bool
+	pub dictionaryId: U32
+	pub skippableDataSize: I64
+}
+
+/// Configuration options for RFC 8878 Zstandard compression.
+pub struct CompressOptions {
+	/// Compression level (`0` = store/RLE only, `1..19` = LZ77 + Zstd compressed blocks).
+	pub level: I64 = 3
+	/// Whether to append the 32-bit XXH64 content checksum at the end of the frame.
+	pub checksum: Bool = true
+	/// Whether to include the exact uncompressed `Frame_Content_Size` in the frame header.
+	pub writeContentSize: Bool = true
+}
+
+/// Errors returned while inspecting or decompressing RFC 8878 Zstandard streams.
+pub enum ZstdError {
+	UnexpectedEof(String)
+	InvalidMagic(U32)
+	ReservedBitSet
+	ReservedBlockType
+	UnsupportedDictionary(U32)
+	OutputLimitExceeded(I64, I64)
+	ChecksumMismatch(U32, U32)
+	ContentSizeMismatch(I64, I64)
+	CorruptFseTable(String)
+	CorruptHuffmanTable(String)
+	CorruptLiterals(String)
+	CorruptSequences(String)
+	InvalidOffset(I64)
+	BlockSizeExceeded(I64)
+	WindowSizeTooLarge(I64)
+}
+
+def ZstdError {
+	/// Formats this error as a human-readable diagnostic message.
+	pub fun Message(self) -> String {
+		match self {
+			.UnexpectedEof(ctx) => "zstd: unexpected EOF while reading " + ctx
+			.InvalidMagic(m) => "zstd: invalid frame magic 0x" + HexU32(m)
+			.ReservedBitSet => "zstd: reserved header bit is set"
+			.ReservedBlockType => "zstd: reserved block type 3 encountered"
+			.UnsupportedDictionary(id) => "zstd: dictionary ID ${id} is not supported"
+			.OutputLimitExceeded(got, limit) => "zstd: output size ${got} exceeds limit ${limit}"
+			.ChecksumMismatch(expected, actual) => "zstd: XXH64 checksum mismatch (expected 0x" + HexU32(expected) + ", got 0x" + HexU32(actual) + ")"
+			.ContentSizeMismatch(expected, actual) => "zstd: content size mismatch (expected ${expected}, got ${actual})"
+			.CorruptFseTable(msg) => "zstd: corrupt FSE table: " + msg
+			.CorruptHuffmanTable(msg) => "zstd: corrupt Huffman table: " + msg
+			.CorruptLiterals(msg) => "zstd: corrupt literals section: " + msg
+			.CorruptSequences(msg) => "zstd: corrupt sequences section: " + msg
+			.InvalidOffset(off) => "zstd: invalid match offset ${off}"
+			.BlockSizeExceeded(sz) => "zstd: block size ${sz} exceeds maximum"
+			.WindowSizeTooLarge(ws) => "zstd: window size ${ws} exceeds decoder limit"
+		}
+	}
+}
+
+def ZstdError: ToString {
+	pub fun ToString(self) -> String {
+		self.Message()
+	}
+}
+
+/// Converts the raw bytes of `s` into a `List[U8]`.
+pub fun StringToBytes(s: String) -> List[U8] {
+	let out: List[U8] = []
+	var i: I64 = 0
+	for i < s.Len() {
+		out.Push(s.ByteAt(i))
+		i += 1
+	}
+	out
+}
+
+/// Builds a `String` from raw `bytes`.
+pub fun BytesToString(bytes: List[U8]) -> String {
+	let sb = StringBuilder.New()
+	for b in bytes {
+		sb.AppendByte(b)
+	}
+	sb.Build()
+}
+
+/// Returns `true` if `a` and `b` have identical length and byte contents.
+pub fun EqualBytes(a: List[U8], b: List[U8]) -> Bool {
+	if a.Len() != b.Len() { return false }
+	var i: I64 = 0
+	for i < a.Len() {
+		if a[i] != b[i] { return false }
+		i += 1
+	}
+	true
+}
+
+fun HexDigit(n: I64) -> U8 {
+	if n < 10 {
+		(48 + n) as U8
+	} else {
+		(87 + n) as U8
+	}
+}
+
+fun HexU32(v: U32) -> String {
+	let sb = StringBuilder.New()
+	var shift: I64 = 28
+	for shift >= 0 {
+		let nib = (v >> shift as U32 & 0xF as U32) as I64
+		sb.AppendByte(HexDigit(nib))
+		shift -= 4
+	}
+	sb.Build()
+}
+
+fun ReadLeU16(buf: List[U8], off: I64) -> I64 {
+	buf[off] as I64 | buf[off + 1] as I64 << 8
+}
+
+fun ReadLeU24(buf: List[U8], off: I64) -> I64 {
+	buf[off] as I64 | buf[off + 1] as I64 << 8 | buf[off + 2] as I64 << 16
+}
+
+fun ReadLeU32(buf: List[U8], off: I64) -> U32 {
+	let b0 = buf[off] as U32
+	let b1 = buf[off + 1] as U32
+	let b2 = buf[off + 2] as U32
+	let b3 = buf[off + 3] as U32
+	b0 | b1 << 8 as U32 | b2 << 16 as U32 | b3 << 24 as U32
+}
+
+fun ReadLeU64(buf: List[U8], off: I64) -> U64 {
+	let lo = ReadLeU32(buf, off) as U64
+	let hi = ReadLeU32(buf, off + 4) as U64
+	lo | hi << 32 as U64
+}
+
+fun PushLeU16(out: List[U8], v: I64) {
+	out.Push((v & 0xFF) as U8)
+	out.Push((v >> 8 & 0xFF) as U8)
+}
+
+fun PushLeU24(out: List[U8], v: I64) {
+	out.Push((v & 0xFF) as U8)
+	out.Push((v >> 8 & 0xFF) as U8)
+	out.Push((v >> 16 & 0xFF) as U8)
+}
+
+fun PushLeU32(out: List[U8], v: U32) {
+	out.Push((v & 0xFF as U32) as U8)
+	out.Push((v >> 8 as U32 & 0xFF as U32) as U8)
+	out.Push((v >> 16 as U32 & 0xFF as U32) as U8)
+	out.Push((v >> 24 as U32 & 0xFF as U32) as U8)
+}
+
+fun PushLeU64(out: List[U8], v: U64) {
+	PushLeU32(out, (v & 0xFFFFFFFF as U64) as U32)
+	PushLeU32(out, (v >> 32 as U64 & 0xFFFFFFFF as U64) as U32)
+}
+
+/// Returns floor(log2(v)) for positive integer `v >= 1`.
+fun HighBit(v: I64) -> I64 {
+	var x = v
+	var bit: I64 = 0
+	for x > 1 {
+		x = x >> 1
+		bit += 1
+	}
+	bit
+}
