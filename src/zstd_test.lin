@@ -28,6 +28,16 @@ fun CloneBytes(src: List[U8]) -> List[U8] {
 	out
 }
 
+fun SliceBytes(src: List[U8], start: I64, end: I64) -> List[U8] {
+	let out: List[U8] = []
+	var i = start
+	for i < end {
+		out.Push(src[i])
+		i += 1
+	}
+	out
+}
+
 fun Pad3Digits(n: I64) -> String {
 	if n < 10 {
 		"00${n}"
@@ -396,6 +406,36 @@ fun TestCompressDecompressRoundTripLevelsAndBlocks(t: ^testing.Test) {
 	let compH4 = Compress(h4Data)
 	t.Assert(compH4.Len() < h4Data.Len())
 	t.Assert(EqualBytes(MustDecompress(t, compH4), h4Data))
+
+	// 4b. Exhaustive level 1..19 round-trip on structured text (all compression levels)
+	var allLevels: I64 = 1
+	for allLevels <= 19 {
+		let c = CompressLevel(logBytes, allLevels)
+		t.Assert(EqualBytes(MustDecompress(t, c), logBytes), "level ${allLevels} round-trip failed")
+		allLevels += 1
+	}
+
+	// 4c. Malformed/truncated frame fuzzing: must return errors instead of panicking
+	let validLog = CompressLevel(logBytes, 3)
+	var cut: I64 = 0
+	for cut < 24 && cut < validLog.Len() {
+		let prefix = SliceBytes(validLog, 0, cut)
+		let res = Decompress(prefix)
+		if let .Ok(_) = res {
+			t.Fail("truncated frame must not decompress successfully at cut ${cut}")
+			return
+		}
+		cut += 1
+	}
+	var flipIdx: I64 = 0
+	for flipIdx < 32 {
+		let mangled = CloneBytes(validLog)
+		let idx = flipIdx * 31 % mangled.Len()
+		mangled.Set(idx, mangled[idx] ^ 0xFF as U8)
+		// Corrupt input may either fail or (rarely) decompress to different bytes, but must never panic
+		_ = Decompress(mangled)
+		flipIdx += 1
+	}
 
 	// 5. Options: checksum=false, writeContentSize=false
 	let optsNoMeta = CompressOptions{ level: 3; checksum: false; writeContentSize: false }

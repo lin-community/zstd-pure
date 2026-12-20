@@ -1,0 +1,71 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun ZstdBenchText(n: I64) -> List[U8] {
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < n {
+		sb.Append("record_")
+		sb.Append(I64ToString(i % 1000))
+		sb.Append(": zstandard pure-lin benchmark payload; repeated structured log line.\n")
+		i += 1
+	}
+	StringToBytes(sb.Build())
+}
+
+fun ZstdBenchRandom(n: I64) -> List[U8] {
+	let out: List[U8] = []
+	var rng: U64 = 0x9E3779B97F4A7C15 as U64
+	var i: I64 = 0
+	for i < n {
+		rng = rng * 6364136223846793005 as U64 + 1442695040888963407 as U64
+		out.Push((rng >> 33 & 0xFF as U64) as U8)
+		i += 1
+	}
+	out
+}
+
+@Bench
+fun BenchCompressText_64KB_L3(b: ^testing.Bench) {
+	let data = ZstdBenchText(64)
+	b.SetBytes(data.Len())
+	b.Iter(() => { b.Keep(CompressLevel(data, 3)) })
+}
+
+@Bench
+fun BenchCompressText_64KB_L9(b: ^testing.Bench) {
+	let data = ZstdBenchText(64)
+	b.SetBytes(data.Len())
+	b.Iter(() => { b.Keep(CompressLevel(data, 9)) })
+}
+
+@Bench
+fun BenchCompressRandom_16KB_L3(b: ^testing.Bench) {
+	let data = ZstdBenchRandom(16384)
+	b.SetBytes(data.Len())
+	b.Iter(() => { b.Keep(CompressLevel(data, 3)) })
+}
+
+@Bench
+fun BenchDecompressText_64KB(b: ^testing.Bench) {
+	let data = ZstdBenchText(64)
+	let compressed = CompressLevel(data, 3)
+	b.SetBytes(data.Len())
+	b.Iter(() => { b.Keep(Decompress(compressed)) })
+}
+
+@Bench
+fun BenchDecompressRandom_16KB(b: ^testing.Bench) {
+	let data = ZstdBenchRandom(16384)
+	let compressed = CompressLevel(data, 3)
+	b.SetBytes(data.Len())
+	b.Iter(() => { b.Keep(Decompress(compressed)) })
+}
+
+@Bench
+fun BenchXxh64_64KB(b: ^testing.Bench) {
+	let data = ZstdBenchRandom(65536)
+	b.SetBytes(65536)
+	b.Iter(() => { b.Keep(Xxh64(data)) })
+}

@@ -14,7 +14,7 @@ Zero external dependencies, zero FFI (`[pure]`), cross-target compatible (`nativ
   - All 4 literals block types: `Raw_Literals_Block`, `RLE_Literals_Block`, `Compressed_Literals_Block` (single-stream and 4-stream canonical Huffman with both direct 4-bit weights and 2-state FSE-compressed weights), and `Treeless_Literals_Block`.
   - Full FSE (Finite State Entropy) sequence decoding for Literals Length (LL), Match Length (ML), and Offset (OF) supporting Predefined, RLE, FSE-compressed custom tables, and Repeat modes, exact RFC 8878 §3.1.1.5 repeat-offset updates (`1, 4, 8`), overlapping match copies, and strict output-size limits (`DecompressWithLimit`).
 - **Full RFC 8878 Compressor (`Compress`, `CompressLevel`, `CompressWithOptions`, `CompressString`)**:
-  - Emits RFC 8878 compliant frames with configurable compression level (`0..19`), optional XXH64 content checksum, and optional `Frame_Content_Size`.
+  - Emits RFC 8878 compliant frames with configurable compression level (`0..19`), optional XXH64 content checksum, and optional `Frame_Content_Size`. Note: `Compress` / `CompressOptions` defaults to `checksum = true` (unlike `zstd` CLI default of no checksum); pass `CompressOptions{ checksum: false }` for frames without the 4-byte trailing checksum.
   - Automatic `RLE_Block` detection for constant blocks, `Raw_Block` fallback preventing expansion on incompressible blocks, and LZ77 hash-chain match finder with repeat-offset matching, lazy matching, RLE/direct-weight Huffman literals (1-stream & 4-stream), and Predefined/RLE FSE sequence encoding.
 - **Structured Diagnostics (`ZstdError`)**: Rich error variants for malformed magic, reserved bits/blocks, unsupported dictionaries, corrupt FSE/Huffman/sequence streams, invalid offsets, truncated input, content size mismatch, XXH64 checksum mismatch, and output limit exceeded.
 
@@ -97,6 +97,11 @@ pub fun Main() -> I64 {
 - `ContentChecksum(data: List[U8]) -> U32`
 - `ContentChecksumRange(data: List[U8], start: I64, endExclusive: I64) -> U32`
 - `StringToBytes(s: String) -> List[U8]`, `BytesToString(bytes: List[U8]) -> String`, `EqualBytes(a: List[U8], b: List[U8]) -> Bool`
+- `AppendSlice(dst: List[U8], src: List[U8], start: I64, count: I64)`, `AppendRepeated(dst: List[U8], val: U8, count: I64)`
+
+## Testing & Benchmarks
+
+`lin test --no-cache` runs unit tests, official libzstd golden decompression vectors, all compression levels 1..19 round-trips, and malformed-frame fuzz cases. `lin bench` runs the built-in compression/decompression/XXH64 benchmarks.
 
 ## License
 

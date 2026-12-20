@@ -56,8 +56,13 @@ fun Hash4(data: List[U8], pos: I64) -> I64 {
 }
 
 fun MatchLenAt(data: List[U8], a: I64, b: I64, limit: I64) -> I64 {
+	let maxLen = limit - b
 	var len: I64 = 0
-	for b + len < limit && data[a + len] == data[b + len] {
+	for len + 8 <= maxLen {
+		if ReadLeU64(data, a + len) != ReadLeU64(data, b + len) { break }
+		len += 8
+	}
+	for len < maxLen && data[a + len] == data[b + len] {
 		len += 1
 	}
 	len
@@ -74,15 +79,16 @@ fun IsAllSameByte(data: List[U8], start: I64, end: I64) -> Bool {
 	true
 }
 
-fun AllSameI64(vals: List[I64]) -> Bool {
-	if vals.Len() == 0 { return false }
-	let first = vals[0]
-	var i: I64 = 1
-	for i < vals.Len() {
-		if vals[i] != first { return false }
-		i += 1
-	}
-	true
+struct EncodedSeq {
+	llCode: I64
+	llExVal: I64
+	llExBits: I64
+	mlCode: I64
+	mlExVal: I64
+	mlExBits: I64
+	ofCode: I64
+	ofExVal: I64
+	ofExBits: I64
 }
 
 fun EncodeSequencesSection(out: List[U8], seqLl: List[I64], seqMl: List[I64], seqOfVal: List[I64], llBase: List[I64], llExtra: List[I64], mlBase: List[I64], mlExtra: List[I64], predLlEnc: FseEncTable, predOfEnc: FseEncTable, predMlEnc: FseEncTable) {
@@ -105,42 +111,48 @@ fun EncodeSequencesSection(out: List[U8], seqLl: List[I64], seqMl: List[I64], se
 		out.Push((rem >> 8 & 0xFF) as U8)
 	}
 
-	// Precompute codes and extra bits for all sequences
-	let llCodes: List[I64] = []
-	let llExVals: List[I64] = []
-	let llExBits: List[I64] = []
-
-	let mlCodes: List[I64] = []
-	let mlExVals: List[I64] = []
-	let mlExBits: List[I64] = []
-
-	let ofCodes: List[I64] = []
-	let ofExVals: List[I64] = []
-	let ofExBits: List[I64] = []
+	// Precompute codes and extra bits into a single compact sequence array (9 parallel lists -> 1 list)
+	let seqs: List[EncodedSeq] = []
+	var llIsRle = true
+	var ofIsRle = true
+	var mlIsRle = true
+	var llFirst: I64 = 0
+	var ofFirst: I64 = 0
+	var mlFirst: I64 = 0
 
 	var i: I64 = 0
 	for i < numSeq {
 		let llE = EncodeLlCode(seqLl[i], llBase, llExtra)
-		llCodes.Push(llE.0)
-		llExVals.Push(llE.1)
-		llExBits.Push(llE.2)
-
 		let mlE = EncodeMlCode(seqMl[i], mlBase, mlExtra)
-		mlCodes.Push(mlE.0)
-		mlExVals.Push(mlE.1)
-		mlExBits.Push(mlE.2)
-
 		let ofE = EncodeOfCode(seqOfVal[i])
-		ofCodes.Push(ofE.0)
-		ofExVals.Push(ofE.1)
-		ofExBits.Push(ofE.2)
-
+		if i == 0 {
+			llFirst = llE.0
+			mlFirst = mlE.0
+			ofFirst = ofE.0
+		} else {
+			if llE.0 != llFirst {
+				llIsRle = false
+			}
+			if mlE.0 != mlFirst {
+				mlIsRle = false
+			}
+			if ofE.0 != ofFirst {
+				ofIsRle = false
+			}
+		}
+		seqs.Push(EncodedSeq{
+			llCode: llE.0
+			llExVal: llE.1
+			llExBits: llE.2
+			mlCode: mlE.0
+			mlExVal: mlE.1
+			mlExBits: mlE.2
+			ofCode: ofE.0
+			ofExVal: ofE.1
+			ofExBits: ofE.2
+		})
 		i += 1
 	}
-
-	let llIsRle = AllSameI64(llCodes)
-	let ofIsRle = AllSameI64(ofCodes)
-	let mlIsRle = AllSameI64(mlCodes)
 
 	let llMode = if llIsRle { 1 } else { 0 }
 	let ofMode = if ofIsRle { 1 } else { 0 }
@@ -148,55 +160,57 @@ fun EncodeSequencesSection(out: List[U8], seqLl: List[I64], seqMl: List[I64], se
 
 	out.Push((llMode << 6 | ofMode << 4 | mlMode << 2) as U8)
 	if llIsRle {
-		out.Push(llCodes[0] as U8)
+		out.Push(llFirst as U8)
 	}
 	if ofIsRle {
-		out.Push(ofCodes[0] as U8)
+		out.Push(ofFirst as U8)
 	}
 	if mlIsRle {
-		out.Push(mlCodes[0] as U8)
+		out.Push(mlFirst as U8)
 	}
 
-	let llEnc = if llIsRle { BuildRleFseEncTable(llCodes[0]) } else { predLlEnc }
-	let ofEnc = if ofIsRle { BuildRleFseEncTable(ofCodes[0]) } else { predOfEnc }
-	let mlEnc = if mlIsRle { BuildRleFseEncTable(mlCodes[0]) } else { predMlEnc }
+	let llEnc = if llIsRle { BuildRleFseEncTable(llFirst) } else { predLlEnc }
+	let ofEnc = if ofIsRle { BuildRleFseEncTable(ofFirst) } else { predOfEnc }
+	let mlEnc = if mlIsRle { BuildRleFseEncTable(mlFirst) } else { predMlEnc }
 
 	// Encode backward bitstream (exact inverse of DecodeCompressedBlock)
 	var bw = BackwardBitWriter.New()
 
 	let last = numSeq - 1
-	var llState = if llEnc.isRle { 0 } else { llEnc.firstState[llCodes[last]] }
-	var mlState = if mlEnc.isRle { 0 } else { mlEnc.firstState[mlCodes[last]] }
-	var ofState = if ofEnc.isRle { 0 } else { ofEnc.firstState[ofCodes[last]] }
+	let lastSeq = seqs[last]
+	var llState = if llEnc.isRle { 0 } else { llEnc.firstState[lastSeq.llCode] }
+	var mlState = if mlEnc.isRle { 0 } else { mlEnc.firstState[lastSeq.mlCode] }
+	var ofState = if ofEnc.isRle { 0 } else { ofEnc.firstState[lastSeq.ofCode] }
 
 	// Last sequence extra bits in reverse of decode order (decode: OF, ML, LL -> encode: LL, ML, OF)
-	bw.WriteBits(llExVals[last], llExBits[last])
-	bw.WriteBits(mlExVals[last], mlExBits[last])
-	bw.WriteBits(ofExVals[last], ofExBits[last])
+	bw.WriteBits(lastSeq.llExVal, lastSeq.llExBits)
+	bw.WriteBits(lastSeq.mlExVal, lastSeq.mlExBits)
+	bw.WriteBits(lastSeq.ofExVal, lastSeq.ofExBits)
 
 	var idx = last - 1
 	for idx >= 0 {
+		let cur = seqs[idx]
 		// State updates (decode order: LL, ML, OF -> encode order: OF, ML, LL)
 		if !ofEnc.isRle {
-			let ofPos = ofCodes[idx] * ofEnc.tableSize + ofState
+			let ofPos = cur.ofCode * ofEnc.tableSize + ofState
 			bw.WriteBits(ofEnc.emitBits[ofPos], ofEnc.emitNbBits[ofPos])
 			ofState = ofEnc.prevState[ofPos]
 		}
 		if !mlEnc.isRle {
-			let mlPos = mlCodes[idx] * mlEnc.tableSize + mlState
+			let mlPos = cur.mlCode * mlEnc.tableSize + mlState
 			bw.WriteBits(mlEnc.emitBits[mlPos], mlEnc.emitNbBits[mlPos])
 			mlState = mlEnc.prevState[mlPos]
 		}
 		if !llEnc.isRle {
-			let llPos = llCodes[idx] * llEnc.tableSize + llState
+			let llPos = cur.llCode * llEnc.tableSize + llState
 			bw.WriteBits(llEnc.emitBits[llPos], llEnc.emitNbBits[llPos])
 			llState = llEnc.prevState[llPos]
 		}
 
 		// Sequence extra bits (decode order: OF, ML, LL -> encode order: LL, ML, OF)
-		bw.WriteBits(llExVals[idx], llExBits[idx])
-		bw.WriteBits(mlExVals[idx], mlExBits[idx])
-		bw.WriteBits(ofExVals[idx], ofExBits[idx])
+		bw.WriteBits(cur.llExVal, cur.llExBits)
+		bw.WriteBits(cur.mlExVal, cur.mlExBits)
+		bw.WriteBits(cur.ofExVal, cur.ofExBits)
 
 		idx -= 1
 	}
@@ -276,11 +290,26 @@ fun FindBestMatch(data: List[U8], pos: I64, blockEnd: I64, windowSize: I64, chai
 	var bestLen: I64 = 0
 	var bestOff: I64 = 0
 
-	// 1. Check repeat offsets first (minimum match length 3)
-	let repCands: List[I64] = if litLen > 0 { [reps.rep1, reps.rep2, reps.rep3] } else { [reps.rep2, reps.rep3, reps.rep1 - 1] }
+	// 1. Check repeat offsets first (minimum match length 3) without allocating a candidate list
 	var rIdx: I64 = 0
 	for rIdx < 3 {
-		let candOff = repCands[rIdx]
+		let candOff = if litLen > 0 {
+			if rIdx == 0 {
+				reps.rep1
+			} else if rIdx == 1 {
+				reps.rep2
+			} else {
+				reps.rep3
+			}
+		} else {
+			if rIdx == 0 {
+				reps.rep2
+			} else if rIdx == 1 {
+				reps.rep3
+			} else {
+				reps.rep1 - 1
+			}
+		}
 		if candOff > 0 && candOff <= pos && candOff <= windowSize {
 			let ml = MatchLenAt(data, pos - candOff, pos, blockEnd)
 			if ml >= 3 && ml > bestLen {
@@ -417,12 +446,19 @@ pub fun CompressWithOptions(data: List[U8], opts: CompressOptions) -> List[U8] {
 	let mlBase = MlBaseTable()
 	let mlExtra = MlExtraBitsTable()
 
-	let predLlEnc = if level >= 1 { BuildFseEncTable(PredefinedLlDecTable(), 35) } else { BuildRleFseEncTable(0) }
-	let predOfEnc = if level >= 1 { BuildFseEncTable(PredefinedOfDecTable(), 28) } else { BuildRleFseEncTable(0) }
-	let predMlEnc = if level >= 1 { BuildFseEncTable(PredefinedMlDecTable(), 52) } else { BuildRleFseEncTable(0) }
+	let predLlEnc = if level >= 1 { PredefinedLlEncTable() } else { BuildRleFseEncTable(0) }
+	let predOfEnc = if level >= 1 { PredefinedOfEncTable() } else { BuildRleFseEncTable(0) }
+	let predMlEnc = if level >= 1 { PredefinedMlEncTable() } else { BuildRleFseEncTable(0) }
 
-	// Hash table for LZ77
-	let prevSize = if windowSize > 131072 { 524288 } else { 131072 }
+	// Hash table for LZ77 (prev table sized to min(n, windowSize) rounded up to a power of two)
+	let wantPrevSize = if windowSize > 131072 { 524288 } else { 131072 }
+	var prevSize: I64 = 16
+	for prevSize < n && prevSize < wantPrevSize {
+		prevSize = prevSize << 1
+	}
+	if prevSize > wantPrevSize {
+		prevSize = wantPrevSize
+	}
 	let prevMask = prevSize - 1
 	let head: List[I64] = []
 	let prev: List[I64] = []

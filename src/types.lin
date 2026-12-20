@@ -143,6 +143,25 @@ pub fun EqualBytes(a: List[U8], b: List[U8]) -> Bool {
 	true
 }
 
+/// Appends `count` bytes from `src[start..start+count]` to `dst`.
+pub fun AppendSlice(dst: List[U8], src: List[U8], start: I64, count: I64) {
+	var i: I64 = start
+	let end = start + count
+	for i < end {
+		dst.Push(src[i])
+		i += 1
+	}
+}
+
+/// Appends `count` copies of byte `val` to `dst`.
+pub fun AppendRepeated(dst: List[U8], val: U8, count: I64) {
+	var i: I64 = 0
+	for i < count {
+		dst.Push(val)
+		i += 1
+	}
+}
+
 fun HexDigit(n: I64) -> U8 {
 	if n < 10 {
 		(48 + n) as U8

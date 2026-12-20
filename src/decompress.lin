@@ -1,5 +1,30 @@
 //! RFC 8878 Zstandard frame inspection and full decompression engine.
 
+/// Copies an LZ77 match of length `matchLen` from `output.Len() - offset` to the end of `output`.
+/// Uses 8-byte unrolled copies when `offset >= 8` (non-overlapping within each chunk).
+fun CopyMatchBytes(output: List[U8], offset: I64, matchLen: I64) {
+	var copied: I64 = 0
+	if offset >= 8 {
+		for copied + 8 <= matchLen {
+			let s = output.Len() - offset
+			output.Push(output[s])
+			output.Push(output[s + 1])
+			output.Push(output[s + 2])
+			output.Push(output[s + 3])
+			output.Push(output[s + 4])
+			output.Push(output[s + 5])
+			output.Push(output[s + 6])
+			output.Push(output[s + 7])
+			copied += 8
+		}
+	}
+	for copied < matchLen {
+		let srcIdx = output.Len() - offset
+		output.Push(output[srcIdx])
+		copied += 1
+	}
+}
+
 struct FrameDecoderState {
 	hasHuffman: Bool
 	huffman: HuffmanDecTable
@@ -219,20 +244,12 @@ def FrameDecoderState {
 				if p + regenSize > blockEnd {
 					return .Err(.UnexpectedEof("raw literals payload"))
 				}
-				var i: I64 = 0
-				for i < regenSize {
-					lits.Push(data[p + i])
-					i += 1
-				}
+				AppendSlice(lits, data, p, regenSize)
 				return .Ok(.(lits, p + regenSize))
 			} else {
 				if p + 1 > blockEnd { return .Err(.UnexpectedEof("RLE literal byte")) }
 				let val = data[p]
-				var i: I64 = 0
-				for i < regenSize {
-					lits.Push(val)
-					i += 1
-				}
+				AppendRepeated(lits, val, regenSize)
 				return .Ok(.(lits, p + 1))
 			}
 		}
@@ -340,9 +357,7 @@ def FrameDecoderState {
 			if output.Len() + literals.Len() > maxOutputBytes {
 				return .Err(.OutputLimitExceeded(output.Len() + literals.Len(), maxOutputBytes))
 			}
-			for b in literals {
-				output.Push(b)
-			}
+			AppendSlice(output, literals, 0, literals.Len())
 			return .Ok(true)
 		}
 
@@ -428,11 +443,7 @@ def FrameDecoderState {
 			}
 
 			// Copy literals
-			var k: I64 = 0
-			for k < litLen {
-				output.Push(literals[litPos + k])
-				k += 1
-			}
+			AppendSlice(output, literals, litPos, litLen)
 			litPos += litLen
 
 			// Resolve repeat offsets per RFC 8878 §3.1.1.5
@@ -479,13 +490,8 @@ def FrameDecoderState {
 				return .Err(.InvalidOffset(offset))
 			}
 
-			// Copy match bytes (byte-by-byte to support overlapping offset < matchLen matches)
-			var m: I64 = 0
-			for m < matchLen {
-				let srcIdx = output.Len() - offset
-				output.Push(output[srcIdx])
-				m += 1
-			}
+			// Copy match bytes (8-byte chunks when offset >= 8; byte loop preserves overlapping copies)
+			CopyMatchBytes(output, offset, matchLen)
 
 			seqIdx += 1
 		}
@@ -504,11 +510,7 @@ def FrameDecoderState {
 			if output.Len() + remLits > maxOutputBytes {
 				return .Err(.OutputLimitExceeded(output.Len() + remLits, maxOutputBytes))
 			}
-			var k: I64 = 0
-			for k < remLits {
-				output.Push(literals[litPos + k])
-				k += 1
-			}
+			AppendSlice(output, literals, litPos, remLits)
 		}
 
 		.Ok(true)
@@ -567,11 +569,7 @@ pub fun DecompressWithLimit(data: List[U8], maxOutputBytes: I64) -> List[U8] ! Z
 						if output.Len() + blockSize > maxOutputBytes {
 							return .Err(.OutputLimitExceeded(output.Len() + blockSize, maxOutputBytes))
 						}
-						var i: I64 = 0
-						for i < blockSize {
-							output.Push(data[pos + i])
-							i += 1
-						}
+						AppendSlice(output, data, pos, blockSize)
 						pos += blockSize
 					} else if blockType == 1 {
 						// RLE_Block
@@ -582,11 +580,7 @@ pub fun DecompressWithLimit(data: List[U8], maxOutputBytes: I64) -> List[U8] ! Z
 						}
 						let val = data[pos]
 						pos += 1
-						var i: I64 = 0
-						for i < blockSize {
-							output.Push(val)
-							i += 1
-						}
+						AppendRepeated(output, val, blockSize)
 					} else if blockType == 2 {
 						// Compressed_Block
 						if blockSize > MAX_BLOCK_SIZE || blockSize > maxBlockSize {

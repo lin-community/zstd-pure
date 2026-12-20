@@ -1,5 +1,7 @@
 //! RFC 8878 Finite State Entropy (FSE) tables, bitstream readers/writers, and sequence code tables.
 
+import core.atomic
+
 // ============================================================================
 // Forward Bitstream Reader (LSB-first, used for FSE distribution headers)
 // ============================================================================
@@ -24,19 +26,22 @@ def ForwardBitReader {
 	}
 
 	fun PeekBits(self, n: I64) -> I64 {
-		var result: I64 = 0
-		var i: I64 = 0
-		for i < n {
-			let pos = self.bitPos + i
-			if pos < self.totalBits {
-				let byteIdx = self.start + pos / 8
-				let bitIdx = pos % 8
-				let bit = self.data[byteIdx] as I64 >> bitIdx & 1
-				result = result | bit << i
-			}
-			i += 1
+		if n <= 0 { return 0 }
+		let avail = self.totalBits - self.bitPos
+		let take = if n < avail { n } else { avail }
+		if take <= 0 { return 0 }
+		let byteIdx = self.start + self.bitPos / 8
+		let bitOff = (self.bitPos % 8) as U64
+		let needBytes = (self.bitPos % 8 + take + 7) / 8
+		var acc: U64 = 0 as U64
+		var loaded: I64 = 0
+		for loaded < needBytes && loaded < 8 {
+			acc = acc | self.data[byteIdx + loaded] as U64 << (loaded * 8) as U64
+			loaded += 1
 		}
-		result
+		let shifted = acc >> bitOff
+		let mask = if take >= 64 { 0xFFFFFFFFFFFFFFFF as U64 } else { (1 as U64 << take as U64) - 1 as U64 }
+		(shifted & mask) as I64
 	}
 
 	fun Consume(var self, n: I64) -> Bool {
@@ -469,24 +474,27 @@ fun PredefinedOfNorm() -> List[I64] {
 }
 
 fun PredefinedLlDecTable() -> FseDecTable {
-	match BuildFseDecTable(PredefinedLlNorm(), 6) {
-		.Ok(t) => t
-		.Err(_) => BuildRleFseDecTable(0)
-	}
+	ZstdStaticTablesGet().llDec
 }
 
 fun PredefinedMlDecTable() -> FseDecTable {
-	match BuildFseDecTable(PredefinedMlNorm(), 6) {
-		.Ok(t) => t
-		.Err(_) => BuildRleFseDecTable(0)
-	}
+	ZstdStaticTablesGet().mlDec
 }
 
 fun PredefinedOfDecTable() -> FseDecTable {
-	match BuildFseDecTable(PredefinedOfNorm(), 5) {
-		.Ok(t) => t
-		.Err(_) => BuildRleFseDecTable(0)
-	}
+	ZstdStaticTablesGet().ofDec
+}
+
+fun PredefinedLlEncTable() -> FseEncTable {
+	ZstdStaticTablesGet().llEnc
+}
+
+fun PredefinedMlEncTable() -> FseEncTable {
+	ZstdStaticTablesGet().mlEnc
+}
+
+fun PredefinedOfEncTable() -> FseEncTable {
+	ZstdStaticTablesGet().ofEnc
 }
 
 // ============================================================================
@@ -494,19 +502,19 @@ fun PredefinedOfDecTable() -> FseDecTable {
 // ============================================================================
 
 fun LlBaseTable() -> List[I64] {
-	[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32, 40, 48, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536]
+	ZstdStaticTablesGet().llBase
 }
 
 fun LlExtraBitsTable() -> List[I64] {
-	[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+	ZstdStaticTablesGet().llExtra
 }
 
 fun MlBaseTable() -> List[I64] {
-	[3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 37, 39, 41, 43, 47, 51, 59, 67, 83, 99, 131, 259, 515, 1027, 2051, 4099, 8195, 16387, 32771, 65539]
+	ZstdStaticTablesGet().mlBase
 }
 
 fun MlExtraBitsTable() -> List[I64] {
-	[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+	ZstdStaticTablesGet().mlExtra
 }
 
 /// Encodes a literals length `ll >= 0` into `(llCode, extraVal, extraBits)`.
@@ -536,4 +544,82 @@ fun EncodeOfCode(offsetVal: I64) -> struct(I64, I64, I64) {
 	let code = HighBit(offsetVal)
 	let extraVal = offsetVal - (1 << code)
 	.(code, extraVal, code)
+}
+
+// ============================================================================
+// Process-wide cached static tables (predefined FSE dec/enc + LL/ML base tables)
+// ============================================================================
+
+struct ZstdStaticTables {
+	llBase: List[I64]
+	llExtra: List[I64]
+	mlBase: List[I64]
+	mlExtra: List[I64]
+	llDec: FseDecTable
+	mlDec: FseDecTable
+	ofDec: FseDecTable
+	llEnc: FseEncTable
+	mlEnc: FseEncTable
+	ofEnc: FseEncTable
+}
+
+let ZSTD_STATIC_LOCK: atomic.I64 = atomic.I64.New(0)
+
+/// Returns process-wide cached predefined FSE encode/decode tables and LL/ML code tables,
+/// lazily initializing them once under an atomic spinlock.
+
+unsafe var ZSTD_STATIC_CACHE: ?ZstdStaticTables = .None
+
+fun BuildZstdStaticTables() -> ZstdStaticTables {
+	let llDec = match BuildFseDecTable(PredefinedLlNorm(), 6) {
+		.Ok(t) => t
+		.Err(_) => BuildRleFseDecTable(0)
+	}
+	let mlDec = match BuildFseDecTable(PredefinedMlNorm(), 6) {
+		.Ok(t) => t
+		.Err(_) => BuildRleFseDecTable(0)
+	}
+	let ofDec = match BuildFseDecTable(PredefinedOfNorm(), 5) {
+		.Ok(t) => t
+		.Err(_) => BuildRleFseDecTable(0)
+	}
+	let llBase: List[I64] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32, 40, 48, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536]
+	let llExtra: List[I64] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+	let mlBase: List[I64] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 37, 39, 41, 43, 47, 51, 59, 67, 83, 99, 131, 259, 515, 1027, 2051, 4099, 8195, 16387, 32771, 65539]
+	let mlExtra: List[I64] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+	ZstdStaticTables{
+		llBase: llBase
+		llExtra: llExtra
+		mlBase: mlBase
+		mlExtra: mlExtra
+		llDec: llDec
+		mlDec: mlDec
+		ofDec: ofDec
+		llEnc: BuildFseEncTable(llDec, 35)
+		mlEnc: BuildFseEncTable(mlDec, 52)
+		ofEnc: BuildFseEncTable(ofDec, 28)
+	}
+}
+
+fun ZstdStaticTablesGet() -> ZstdStaticTables {
+	var spins: I64 = 0
+	for !ZSTD_STATIC_LOCK.CompareExchange(0 as I64, 1 as I64) {
+		spins += 1
+		if spins > 100000000 {
+			panic "zstd: static table cache lock timeout"
+		}
+	}
+	let cached = unsafe { ZSTD_STATIC_CACHE }
+	let result = match cached {
+		.Some(t) => t
+		.None => {
+			let t = BuildZstdStaticTables()
+			unsafe {
+				ZSTD_STATIC_CACHE = .Some(t)
+			}
+			t
+		}
+	}
+	ZSTD_STATIC_LOCK.Store(0 as I64)
+	result
 }
