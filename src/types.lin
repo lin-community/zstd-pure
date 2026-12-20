@@ -144,9 +144,20 @@ pub fun EqualBytes(a: List[U8], b: List[U8]) -> Bool {
 }
 
 /// Appends `count` bytes from `src[start..start+count]` to `dst`.
+///
+/// NOTE(lin): `std.prelude.List[U8]` exposes no reserve/preallocation or bulk-append API
+/// (see `LIN_ISSUES.md` ISSUE-019), so this helper unrolls the `Push` loop 4x to reduce
+/// loop overhead while retaining the byte-wise append workaround until std adds bulk copy.
 pub fun AppendSlice(dst: List[U8], src: List[U8], start: I64, count: I64) {
-	var i: I64 = start
 	let end = start + count
+	var i: I64 = start
+	for i + 4 <= end {
+		dst.Push(src[i])
+		dst.Push(src[i + 1])
+		dst.Push(src[i + 2])
+		dst.Push(src[i + 3])
+		i += 4
+	}
 	for i < end {
 		dst.Push(src[i])
 		i += 1

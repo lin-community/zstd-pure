@@ -7,6 +7,7 @@ Zero external dependencies, zero FFI (`[pure]`), cross-target compatible (`nativ
 ## Features
 
 - **XXH64 Checksum (`Xxh64`, `Xxh64WithSeed`, `ContentChecksum`)**: Full 64-bit XXHash64 implementation with seed support and RFC 8878 32-bit Content Checksum verification.
+- **Reusable Streaming Decoder (`StreamDecoder`, `NewStreamDecoder`, `NewDefaultStreamDecoder`, `DecompressStreamChunks`)**: Incremental `Feed(chunk)` / `Finish()` / `TakeOutput()` API that decodes complete blocks and frames as input arrives, supports multi-frame and skippable streams across arbitrary chunk boundaries, enforces a cumulative output cap, and can be reused via `Reset()` or `Decode(data)`. `DecompressWithLimit`/`Decompress` remain the one-shot wrappers.
 - **Full RFC 8878 Decompressor (`Decompress`, `DecompressWithLimit`, `DecompressString`, `InspectFrame`)**:
   - Standard frames (`0xFD2FB528`), Skippable frames (`0x184D2A50..0x184D2A5F`), and concatenated multi-frame streams.
   - Complete Frame Header Descriptor decoding (`Frame_Content_Size`, `Single_Segment_Flag`, `Window_Descriptor`, `Content_Checksum_Flag`, `Dictionary_ID_Flag`).
@@ -90,6 +91,9 @@ pub fun Main() -> I64 {
 - `Decompress(data: List[U8]) -> List[U8] ! ZstdError`
 - `DecompressWithLimit(data: List[U8], maxOutputBytes: I64) -> List[U8] ! ZstdError`
 - `DecompressString(data: List[U8]) -> String ! ZstdError`
+- `NewStreamDecoder(maxOutputBytes: I64) -> StreamDecoder`, `NewDefaultStreamDecoder() -> StreamDecoder`
+- `StreamDecoder.Feed(chunk: List[U8]) -> Unit ! ZstdError`, `Finish() -> Unit ! ZstdError`, `TakeOutput() -> List[U8]`, `PendingOutputLen() -> I64`, `IsFrameActive() -> Bool`, `Reset()`, `Decode(data: List[U8]) -> List[U8] ! ZstdError`
+- `DecompressStreamChunks(chunks: List[List[U8]], maxOutputBytes: I64) -> List[U8] ! ZstdError`
 - `InspectFrame(data: List[U8]) -> FrameInfo ! ZstdError`
 - `Xxh64(data: List[U8]) -> U64`
 - `Xxh64WithSeed(data: List[U8], seed: U64) -> U64`
@@ -99,9 +103,14 @@ pub fun Main() -> I64 {
 - `StringToBytes(s: String) -> List[U8]`, `BytesToString(bytes: List[U8]) -> String`, `EqualBytes(a: List[U8], b: List[U8]) -> Bool`
 - `AppendSlice(dst: List[U8], src: List[U8], start: I64, count: I64)`, `AppendRepeated(dst: List[U8], val: U8, count: I64)`
 
+## Performance & Sharing Notes
+
+- **AppendSlice workaround (ZS-4 / ISSUE-019)**: `src/types.lin` `AppendSlice` reduces loop overhead with a 4x unrolled `Push` loop, but remains byte-wise because `std.prelude.List[U8]` has no reserve/bulk-append API (`LIN_ISSUES.md` ISSUE-019).
+- **Shared byte helpers (SH-2/SH-10)**: `StringToBytes`/`BytesToString`/`EqualBytes` remain local duplicates of the workspace `bytes` package; migration is blocked because `lin-community/bytes` is not yet published in the offline registry and `path` dependencies are not allowed.
+
 ## Testing & Benchmarks
 
-`lin test --no-cache` runs unit tests, official libzstd golden decompression vectors, all compression levels 1..19 round-trips, and malformed-frame fuzz cases. `lin bench` runs the built-in compression/decompression/XXH64 benchmarks.
+`lin test --no-cache` runs unit tests, official libzstd golden decompression vectors, all compression levels 1..19 round-trips, streaming decoder boundary/multi-frame/reuse/error tests, and malformed-frame fuzz cases. `lin bench` runs the built-in compression/decompression/streaming/XXH64 benchmarks.
 
 ## License
 

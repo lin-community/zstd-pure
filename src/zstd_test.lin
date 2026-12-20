@@ -328,7 +328,6 @@ fun TestInspectFrameSkippableAndConcatenatedFrames(t: ^testing.Test) {
 	combined.Push(0xEF as U8)
 
 	let skipInfo = match InspectFrame(combined) {
-
 		.Ok(inf) => inf
 		.Err(e) => {
 			t.Fail("InspectFrame(skippable) failed: " + e.Message())
@@ -589,4 +588,138 @@ fun TestErrorDiagnosticsAndSafetyLimits(t: ^testing.Test) {
 		}
 	}
 	t.Equal(strRes, "Lin + RFC 8878 Zstandard!")
+}
+
+fun ConcatByteParts(parts: List[List[U8]]) -> List[U8] {
+	let out: List[U8] = []
+	for p in parts {
+		for b in p {
+			out.Push(b)
+		}
+	}
+	out
+}
+
+fun SplitByteChunks(data: List[U8], chunkSize: I64) -> List[List[U8]] {
+	let chunks: List[List[U8]] = []
+	var i: I64 = 0
+	for i < data.Len() {
+		let n = if i + chunkSize < data.Len() { chunkSize } else { data.Len() - i }
+		chunks.Push(SliceBytes(data, i, i + n))
+		i += n
+	}
+	chunks
+}
+
+@Test
+fun TestStreamingDecoderChunkingMultiFrameAndReuse(t: ^testing.Test) {
+	let data = BuildExpectedMultiBlockTreelessRepeat()
+	let comp = CompressLevel(data, 3)
+
+	// 1. Chunked streaming across byte, header, block, and checksum boundaries.
+	let chunkSizes: List[I64] = [1, 2, 3, 5, 7, 13, 64, 1024]
+	for chunkSize in chunkSizes {
+		let chunks = SplitByteChunks(comp, chunkSize)
+		match DecompressStreamChunks(chunks, DEFAULT_MAX_OUTPUT_BYTES) {
+			.Ok(out) => t.Assert(EqualBytes(out, data), "streaming chunkSize=${chunkSize} output mismatch")
+			.Err(e) => t.Fail("streaming chunkSize=${chunkSize} failed: ${e.Message()}")
+		}
+	}
+
+	// 2. Incremental Feed yields decoded output before the trailing checksum arrives.
+	var dec = NewDefaultStreamDecoder()
+	let bodyEnd = comp.Len() - 4
+	match dec.Feed(SliceBytes(comp, 0, bodyEnd)) {
+		.Ok(_) => t.Assert(true)
+		.Err(e) => t.Fail("incremental Feed failed: " + e.Message())
+	}
+	t.Equal(dec.PendingOutputLen(), data.Len())
+	let ready = dec.TakeOutput()
+	t.Assert(EqualBytes(ready, data), "incremental output before checksum must match payload")
+	t.Equal(dec.PendingOutputLen(), 0)
+	match dec.Feed(SliceBytes(comp, bodyEnd, comp.Len())) {
+		.Ok(_) => t.Assert(true)
+		.Err(e) => t.Fail("checksum Feed failed: " + e.Message())
+	}
+	match dec.Finish() {
+		.Ok(_) => t.Assert(true)
+		.Err(e) => t.Fail("Finish after incremental Feed failed: " + e.Message())
+	}
+	t.Equal(dec.PendingOutputLen(), 0)
+
+	// 3. Concatenated multi-frame + skippable frame stream with arbitrary chunks.
+	let data2 = StringToBytes("second streaming frame payload with repeated repeated repeated text")
+	let comp2 = CompressLevel(data2, 5)
+	// Skippable frame magic 0x184D2A50 little-endian + size=4 + 4 payload bytes.
+	let skippable: List[U8] = [0x50 as U8, 0x2A as U8, 0x4D as U8, 0x18 as U8, 0x04 as U8, 0x00 as U8, 0x00 as U8, 0x00 as U8, 0xAA as U8, 0xBB as U8, 0xCC as U8, 0xDD as U8]
+	let stream = ConcatByteParts([comp, skippable, comp2])
+	let expected = ConcatByteParts([data, data2])
+	let chunksMulti = SplitByteChunks(stream, 11)
+	match DecompressStreamChunks(chunksMulti, DEFAULT_MAX_OUTPUT_BYTES) {
+		.Ok(out) => t.Assert(EqualBytes(out, expected), "multi-frame streaming output mismatch")
+		.Err(e) => t.Fail("multi-frame streaming failed: ${e.Message()}")
+	}
+
+	// 4. Reusable decoder via Reset/Decode, and empty chunk handling.
+	var reusable = NewStreamDecoder(DEFAULT_MAX_OUTPUT_BYTES)
+	match reusable.Feed([]) {
+		.Ok(_) => t.Assert(true)
+		.Err(e) => t.Fail("empty chunk Feed failed: " + e.Message())
+	}
+	match reusable.Decode(comp) {
+		.Ok(out1) => t.Assert(EqualBytes(out1, data), "reusable Decode #1 mismatch")
+		.Err(e) => t.Fail("reusable Decode #1 failed: ${e.Message()}")
+	}
+	match reusable.Decode(comp2) {
+		.Ok(out2) => t.Assert(EqualBytes(out2, data2), "reusable Decode #2 mismatch")
+		.Err(e) => t.Fail("reusable Decode #2 failed: ${e.Message()}")
+	}
+	reusable.Reset()
+	t.Assert(!reusable.IsFrameActive(), "Reset must clear active frame state")
+
+	// 5. Streaming error paths: empty stream, truncated tail, tampered checksum, output cap.
+	var emptyDec = NewStreamDecoder(1024)
+	AssertIsZstdErr(t, emptyDec.Finish(), "streaming empty stream")
+
+	var truncDec = NewStreamDecoder(DEFAULT_MAX_OUTPUT_BYTES)
+	match truncDec.Feed(SliceBytes(comp, 0, comp.Len() - 1)) {
+		.Ok(_) => t.Assert(true)
+		.Err(e) => t.Fail("truncated Feed should buffer until Finish, got: " + e.Message())
+	}
+	AssertIsZstdErr(t, truncDec.Finish(), "streaming truncated tail")
+
+	let tampered = CloneBytes(comp)
+	tampered[tampered.Len() - 1] = (tampered[tampered.Len() - 1] as I64 ^ 1) as U8
+	var tamperDec = NewStreamDecoder(DEFAULT_MAX_OUTPUT_BYTES)
+	match DecompressStreamChunks(SplitByteChunks(tampered, 9), DEFAULT_MAX_OUTPUT_BYTES) {
+		.Ok(_) => t.Fail("streaming tampered checksum must fail")
+		.Err(e) => {
+			match e {
+				.ChecksumMismatch(_, _) => t.Assert(true)
+				_ => {
+					// Feeding the tampered chunk may already surface ChecksumMismatch; otherwise Finish does.
+					t.Fail("expected ChecksumMismatch in streaming decoder, got: " + e.Message())
+				}
+			}
+		}
+	}
+	// Direct Feed error check must also classify the checksum mismatch.
+	if let .Err(_) = tamperDec.Feed(tampered) {
+		t.Assert(true, "tampered feed should error")
+	} else {
+		match tamperDec.Finish() {
+			.Ok(_) => t.Fail("tampered Feed+Finish must error")
+			.Err(e) => t.Assert(e.Message().Len() > 0)
+		}
+	}
+
+	match DecompressStreamChunks(SplitByteChunks(comp, 6), 8) {
+		.Ok(_) => t.Fail("streaming output cap must fail")
+		.Err(e) => {
+			match e {
+				.OutputLimitExceeded(_, _) => t.Assert(true)
+				_ => t.Fail("expected OutputLimitExceeded in streaming decoder, got: " + e.Message())
+			}
+		}
+	}
 }

@@ -69,3 +69,21 @@ fun BenchXxh64_64KB(b: ^testing.Bench) {
 	b.SetBytes(65536)
 	b.Iter(() => { b.Keep(Xxh64(data)) })
 }
+
+@Bench
+fun BenchDecompressStreamText_64KB(b: ^testing.Bench) {
+	let data = ZstdBenchText(64)
+	let compressed = CompressLevel(data, 3)
+	// Feed in 4 KiB input chunks to exercise the reusable streaming decoder.
+	let chunks: List[List[U8]] = []
+	var i: I64 = 0
+	for i < compressed.Len() {
+		let n = if i + 4096 < compressed.Len() { 4096 } else { compressed.Len() - i }
+		let chunk: List[U8] = []
+		AppendSlice(chunk, compressed, i, n)
+		chunks.Push(chunk)
+		i += n
+	}
+	b.SetBytes(data.Len())
+	b.Iter(() => { b.Keep(DecompressStreamChunks(chunks, DEFAULT_MAX_OUTPUT_BYTES)) })
+}
