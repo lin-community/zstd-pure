@@ -704,12 +704,23 @@ fun TestStreamingDecoderChunkingMultiFrameAndReuse(t: ^testing.Test) {
 		}
 	}
 	// Direct Feed error check must also classify the checksum mismatch.
-	if let .Err(_) = tamperDec.Feed(tampered) {
-		t.Assert(true, "tampered feed should error")
-	} else {
-		match tamperDec.Finish() {
-			.Ok(_) => t.Fail("tampered Feed+Finish must error")
-			.Err(e) => t.Assert(e.Message().Len() > 0)
+	match tamperDec.Feed(tampered) {
+		.Err(e) => {
+			match e {
+				.ChecksumMismatch(_, _) => t.Assert(true, "tampered feed should error")
+				_ => t.Fail("expected ChecksumMismatch from tampered Feed, got: " + e.Message())
+			}
+		}
+		.Ok(_) => {
+			match tamperDec.Finish() {
+				.Ok(_) => t.Fail("tampered Feed+Finish must error")
+				.Err(e) => {
+					match e {
+						.ChecksumMismatch(_, _) => t.Assert(true, "tampered finish should error")
+						_ => t.Fail("expected ChecksumMismatch from tampered Finish, got: " + e.Message())
+					}
+				}
+			}
 		}
 	}
 

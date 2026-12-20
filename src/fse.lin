@@ -573,15 +573,15 @@ unsafe var ZSTD_STATIC_CACHE: ?ZstdStaticTables = .None
 fun BuildZstdStaticTables() -> ZstdStaticTables {
 	let llDec = match BuildFseDecTable(PredefinedLlNorm(), 6) {
 		.Ok(t) => t
-		.Err(_) => BuildRleFseDecTable(0)
+		.Err(e) => panic ("zstd: invalid predefined LL table: " + e.Message())
 	}
 	let mlDec = match BuildFseDecTable(PredefinedMlNorm(), 6) {
 		.Ok(t) => t
-		.Err(_) => BuildRleFseDecTable(0)
+		.Err(e) => panic ("zstd: invalid predefined ML table: " + e.Message())
 	}
 	let ofDec = match BuildFseDecTable(PredefinedOfNorm(), 5) {
 		.Ok(t) => t
-		.Err(_) => BuildRleFseDecTable(0)
+		.Err(e) => panic ("zstd: invalid predefined OF table: " + e.Message())
 	}
 	let llBase: List[I64] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32, 40, 48, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536]
 	let llExtra: List[I64] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
@@ -609,8 +609,11 @@ fun ZstdStaticTablesGet() -> ZstdStaticTables {
 			panic "zstd: static table cache lock timeout"
 		}
 	}
+	defer {
+		ZSTD_STATIC_LOCK.Store(0 as I64)
+	}
 	let cached = unsafe { ZSTD_STATIC_CACHE }
-	let result = match cached {
+	match cached {
 		.Some(t) => t
 		.None => {
 			let t = BuildZstdStaticTables()
@@ -620,6 +623,4 @@ fun ZstdStaticTablesGet() -> ZstdStaticTables {
 			t
 		}
 	}
-	ZSTD_STATIC_LOCK.Store(0 as I64)
-	result
 }
