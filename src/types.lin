@@ -141,6 +141,8 @@ pub fun EqualBytes(a: List[U8], b: List[U8]) -> Bool {
 /// Appends `count` bytes from `src[start..start+count]` to `dst`.
 pub fun AppendSlice(dst: List[U8], src: List[U8], start: I64, count: I64) {
 	if count <= 0 { return }
+	// Reserve before slicing so self-append never invalidates the source view if growth reallocates.
+	dst.Reserve(count)
 	dst.AppendSlice(src[start..start + count])
 }
 

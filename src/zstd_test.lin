@@ -863,3 +863,59 @@ fun TestStreamingDecoderChunkingMultiFrameAndReuse(t: ^testing.Test) {
 		}
 	}
 }
+
+@Test
+fun TestAppendSliceSelfAliasingAndReserve(t: ^testing.Test) {
+	// Self-append when dst is exactly at capacity: Reserve must precede slicing so
+	// list growth cannot invalidate the source slice.
+	let exact = List[U8].WithCapacity(4)
+	exact.Push(1 as U8)
+	exact.Push(2 as U8)
+	exact.Push(3 as U8)
+	exact.Push(4 as U8)
+	AppendSlice(exact, exact, 0, 4)
+	let wantExact: List[U8] = [1 as U8, 2 as U8, 3 as U8, 4 as U8, 1 as U8, 2 as U8, 3 as U8, 4 as U8]
+	t.Assert(EqualBytes(exact, wantExact), "self-append at capacity must duplicate bytes")
+
+	// Self-append of a middle subrange with no spare capacity.
+	let sub = List[U8].WithCapacity(5)
+	var i: I64 = 0
+	for i < 5 {
+		sub.Push((10 + i * 10) as U8)
+		i += 1
+	}
+	AppendSlice(sub, sub, 1, 3)
+	let wantSub: List[U8] = [10 as U8, 20 as U8, 30 as U8, 40 as U8, 50 as U8, 20 as U8, 30 as U8, 40 as U8]
+	t.Assert(EqualBytes(sub, wantSub), "self-append middle range must preserve bytes")
+
+	// Repeated self-append across several capacity growths.
+	let grow: List[U8] = [7 as U8, 8 as U8, 9 as U8]
+	AppendSlice(grow, grow, 0, 3)
+	AppendSlice(grow, grow, 3, 3)
+	AppendSlice(grow, grow, 0, grow.Len())
+	let wantGrow: List[U8] = [7 as U8, 8 as U8, 9 as U8, 7 as U8, 8 as U8, 9 as U8, 7 as U8, 8 as U8, 9 as U8, 7 as U8, 8 as U8, 9 as U8, 7 as U8, 8 as U8, 9 as U8, 7 as U8, 8 as U8, 9 as U8]
+	t.Assert(EqualBytes(grow, wantGrow), "repeated self-append must stay consistent")
+
+	// Separate source remains intact, including when destination grows.
+	let src: List[U8] = [1 as U8, 2 as U8, 3 as U8, 4 as U8]
+	let dst = List[U8].WithCapacity(2)
+	dst.Push(9 as U8)
+	dst.Push(8 as U8)
+	AppendSlice(dst, src, 1, 2)
+	let wantDst: List[U8] = [9 as U8, 8 as U8, 2 as U8, 3 as U8]
+	let wantSrc: List[U8] = [1 as U8, 2 as U8, 3 as U8, 4 as U8]
+	t.Assert(EqualBytes(dst, wantDst), "separate destination append mismatch")
+	t.Assert(EqualBytes(src, wantSrc), "source must remain unchanged")
+
+	// Zero/negative count and empty self-append ranges are no-ops.
+	let empty: List[U8] = []
+	AppendSlice(empty, empty, 0, 0)
+	AppendSlice(empty, empty, 0, -3)
+	t.Equal(empty.Len(), 0)
+	let noop: List[U8] = [42 as U8]
+	let wantNoop: List[U8] = [42 as U8]
+	AppendSlice(noop, noop, 0, 0)
+	AppendSlice(noop, noop, 1, -1)
+	t.Equal(noop.Len(), 1)
+	t.Assert(EqualBytes(noop, wantNoop), "zero/negative count must not modify destination")
+}
