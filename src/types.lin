@@ -114,22 +114,17 @@ def ZstdError: ToString {
 
 /// Converts the raw bytes of `s` into a `List[U8]`.
 pub fun StringToBytes(s: String) -> List[U8] {
-	let out: List[U8] = []
-	var i: I64 = 0
-	for i < s.Len() {
-		out.Push(s.ByteAt(i))
-		i += 1
+	let out = List[U8].WithCapacity(s.Len())
+	if s.Len() > 0 {
+		out.AppendSlice(s.Bytes())
 	}
 	out
 }
 
 /// Builds a `String` from raw `bytes`.
 pub fun BytesToString(bytes: List[U8]) -> String {
-	let sb = StringBuilder.New()
-	for b in bytes {
-		sb.AppendByte(b)
-	}
-	sb.Build()
+	if bytes.Len() == 0 { return "" }
+	String.FromBytes(bytes[0..bytes.Len()])
 }
 
 /// Returns `true` if `a` and `b` have identical length and byte contents.
@@ -144,28 +139,15 @@ pub fun EqualBytes(a: List[U8], b: List[U8]) -> Bool {
 }
 
 /// Appends `count` bytes from `src[start..start+count]` to `dst`.
-///
-/// NOTE(lin): `std.prelude.List[U8]` exposes no reserve/preallocation or bulk-append API
-/// (see `LIN_ISSUES.md` ISSUE-019), so this helper unrolls the `Push` loop 4x to reduce
-/// loop overhead while retaining the byte-wise append workaround until std adds bulk copy.
 pub fun AppendSlice(dst: List[U8], src: List[U8], start: I64, count: I64) {
-	let end = start + count
-	var i: I64 = start
-	for i + 4 <= end {
-		dst.Push(src[i])
-		dst.Push(src[i + 1])
-		dst.Push(src[i + 2])
-		dst.Push(src[i + 3])
-		i += 4
-	}
-	for i < end {
-		dst.Push(src[i])
-		i += 1
-	}
+	if count <= 0 { return }
+	dst.AppendSlice(src[start..start + count])
 }
 
 /// Appends `count` copies of byte `val` to `dst`.
 pub fun AppendRepeated(dst: List[U8], val: U8, count: I64) {
+	if count <= 0 { return }
+	dst.Reserve(count)
 	var i: I64 = 0
 	for i < count {
 		dst.Push(val)

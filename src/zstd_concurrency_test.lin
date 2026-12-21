@@ -1,0 +1,67 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_THREADS)
+
+import std.testing
+import std.time
+
+@Test
+fun TestConcurrentCompressDecompressStaticTables(t: ^testing.Test) {
+	// Exercise concurrent cold/hot access to the std.sync.Once static table cache.
+	let sb = StringBuilder.New()
+	var rec: I64 = 0
+	for rec < 64 {
+		sb.Append("concurrent_record_")
+		sb.Append(I64ToString(rec))
+		sb.Append(": pure-lin zstandard static table initialization payload.\n")
+		rec += 1
+	}
+	let data = StringToBytes(sb.Build())
+
+	let workers: I64 = 8
+	let tasks: List[Task[I64]] = []
+	var i: I64 = 0
+	for i < workers {
+		let idx = i
+		tasks.Push(spawn {
+			time.SleepMillis(2)
+			let payload = data
+			var ok = true
+			if idx % 2 == 0 {
+				let comp = CompressLevel(payload, 3)
+				match Decompress(comp) {
+					.Ok(dec) => {
+						if !EqualBytes(dec, payload) {
+							ok = false
+						}
+					}
+					.Err(_) => {
+						ok = false
+					}
+				}
+			} else {
+				let comp = CompressLevel(payload, 9)
+				match DecompressWithLimit(comp, DEFAULT_MAX_OUTPUT_BYTES) {
+					.Ok(dec) => {
+						if !EqualBytes(dec, payload) {
+							ok = false
+						}
+					}
+					.Err(_) => {
+						ok = false
+					}
+				}
+			}
+			if ok {
+				1
+			} else {
+				0
+			}
+		})
+		i += 1
+	}
+
+	var passed: I64 = 0
+	for tk in tasks {
+		passed += tk.Join()
+	}
+	t.Equal(passed, workers)
+}

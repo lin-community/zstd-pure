@@ -27,6 +27,13 @@ fun ZstdBenchRandom(n: I64) -> List[U8] {
 }
 
 @Bench
+fun BenchCompressTiny_48B_L3(b: ^testing.Bench) {
+	let data = StringToBytes("record_1: zstandard tiny benchmark payload; repeated!")
+	b.SetBytes(data.Len())
+	b.Iter(() => { b.Keep(CompressLevel(data, 3)) })
+}
+
+@Bench
 fun BenchCompressText_64KB_L3(b: ^testing.Bench) {
 	let data = ZstdBenchText(64)
 	b.SetBytes(data.Len())

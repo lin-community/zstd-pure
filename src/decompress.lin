@@ -3,6 +3,8 @@
 /// Copies an LZ77 match of length `matchLen` from `output.Len() - offset` to the end of `output`.
 /// Uses 8-byte unrolled copies when `offset >= 8` (non-overlapping within each chunk).
 fun CopyMatchBytes(output: List[U8], offset: I64, matchLen: I64) {
+	if matchLen <= 0 { return }
+	output.Reserve(matchLen)
 	var copied: I64 = 0
 	if offset >= 8 {
 		for copied + 8 <= matchLen {
@@ -260,7 +262,7 @@ def FrameDecoderState {
 			}
 
 			let p = start + headerBytes
-			let lits: List[U8] = []
+			let lits = List[U8].WithCapacity(regenSize)
 			if litType == 0 {
 				if p + regenSize > blockEnd {
 					return .Err(.UnexpectedEof("raw literals payload"))
@@ -332,7 +334,7 @@ def FrameDecoderState {
 			}
 		}
 
-		let lits: List[U8] = []
+		let lits = List[U8].WithCapacity(regenSize)
 		if fourStreams {
 			_ = try DecodeHuffman4Streams(self.huffman, data, streamStart, payloadEnd, regenSize, lits)
 		} else {
@@ -451,10 +453,11 @@ def FrameDecoderState {
 			if litPos + litLen > literals.Len() {
 				return .Err(.CorruptSequences("literals length ${litLen} exceeds remaining literals"))
 			}
-			let newBlockLen = output.Len() - blockStartOut + litLen + matchLen
+			let addLen = litLen + matchLen
+			let newBlockLen = output.Len() - blockStartOut + addLen
 			if newBlockLen > maxBlockSize { return .Err(.BlockSizeExceeded(newBlockLen)) }
-			if output.Len() + litLen + matchLen > maxOutputBytes {
-				return .Err(.OutputLimitExceeded(output.Len() + litLen + matchLen, maxOutputBytes))
+			if addLen > maxOutputBytes - output.Len() {
+				return .Err(.OutputLimitExceeded(output.Len() + addLen, maxOutputBytes))
 			}
 
 			// Copy literals
@@ -496,7 +499,7 @@ def FrameDecoderState {
 			if p != blockEnd {
 				return .Err(.CorruptSequences("trailing bytes after zero sequences"))
 			}
-			if output.Len() + literals.Len() > maxOutputBytes {
+			if literals.Len() > maxOutputBytes - output.Len() {
 				return .Err(.OutputLimitExceeded(output.Len() + literals.Len(), maxOutputBytes))
 			}
 			AppendSlice(output, literals, 0, literals.Len())
@@ -527,7 +530,7 @@ def FrameDecoderState {
 			if finalBlockLen > maxBlockSize {
 				return .Err(.BlockSizeExceeded(finalBlockLen))
 			}
-			if output.Len() + remLits > maxOutputBytes {
+			if remLits > maxOutputBytes - output.Len() {
 				return .Err(.OutputLimitExceeded(output.Len() + remLits, maxOutputBytes))
 			}
 			AppendSlice(output, literals, litPos, remLits)
@@ -543,7 +546,8 @@ pub fun DecompressWithLimit(data: List[U8], maxOutputBytes: I64) -> List[U8] ! Z
 	if data.Len() == 0 { return .Err(.UnexpectedEof("empty input stream")) }
 	if maxOutputBytes < 0 { return .Err(.OutputLimitExceeded(0, maxOutputBytes)) }
 
-	let output: List[U8] = []
+	let initCap = if data.Len() < 32768 { data.Len() * 2 } else { 65536 }
+	let output = List[U8].WithCapacity(initCap)
 	var pos: I64 = 0
 
 	for pos < data.Len() {
@@ -562,8 +566,9 @@ pub fun DecompressWithLimit(data: List[U8], maxOutputBytes: I64) -> List[U8] ! Z
 				if info.windowSize > MAX_WINDOW_SIZE {
 					return .Err(.WindowSizeTooLarge(info.windowSize))
 				}
-				if info.hasContentSize && output.Len() + info.contentSize > maxOutputBytes {
-					return .Err(.OutputLimitExceeded(output.Len() + info.contentSize, maxOutputBytes))
+				if info.hasContentSize && info.contentSize > maxOutputBytes - output.Len() {
+					let got = if info.contentSize > 9223372036854775807 - output.Len() { 9223372036854775807 } else { output.Len() + info.contentSize }
+					return .Err(.OutputLimitExceeded(got, maxOutputBytes))
 				}
 
 				let frameStartOut = output.Len()
@@ -586,7 +591,7 @@ pub fun DecompressWithLimit(data: List[U8], maxOutputBytes: I64) -> List[U8] ! Z
 						if pos + blockSize > data.Len() {
 							return .Err(.UnexpectedEof("raw block payload"))
 						}
-						if output.Len() + blockSize > maxOutputBytes {
+						if blockSize > maxOutputBytes - output.Len() {
 							return .Err(.OutputLimitExceeded(output.Len() + blockSize, maxOutputBytes))
 						}
 						AppendSlice(output, data, pos, blockSize)
@@ -595,7 +600,7 @@ pub fun DecompressWithLimit(data: List[U8], maxOutputBytes: I64) -> List[U8] ! Z
 						// RLE_Block
 						if blockSize > maxBlockSize { return .Err(.BlockSizeExceeded(blockSize)) }
 						if pos + 1 > data.Len() { return .Err(.UnexpectedEof("RLE block byte")) }
-						if output.Len() + blockSize > maxOutputBytes {
+						if blockSize > maxOutputBytes - output.Len() {
 							return .Err(.OutputLimitExceeded(output.Len() + blockSize, maxOutputBytes))
 						}
 						let val = data[pos]
@@ -651,8 +656,10 @@ pub fun DecompressString(data: List[U8]) -> String ! ZstdError {
 }
 
 fun CopyByteRange(src: List[U8], start: I64, end: I64) -> List[U8] {
-	let out: List[U8] = []
-	AppendSlice(out, src, start, end - start)
+	let count = end - start
+	if count <= 0 { return List[U8].WithCapacity(0) }
+	let out = List[U8].WithCapacity(count)
+	AppendSlice(out, src, start, count)
 	out
 }
 
@@ -817,7 +824,7 @@ def StreamDecoder {
 							return .Err(.BlockSizeExceeded(blockSize))
 						}
 						if self.pos + 3 + blockSize > self.buf.Len() { return .Ok(.()) }
-						if self.output.Len() + blockSize > self.maxOutputBytes {
+						if blockSize > self.maxOutputBytes - self.output.Len() {
 							return .Err(.OutputLimitExceeded(self.output.Len() + blockSize, self.maxOutputBytes))
 						}
 						AppendSlice(self.output, self.buf, self.pos + 3, blockSize)
@@ -831,7 +838,7 @@ def StreamDecoder {
 							return .Err(.BlockSizeExceeded(blockSize))
 						}
 						if self.pos + 4 > self.buf.Len() { return .Ok(.()) }
-						if self.output.Len() + blockSize > self.maxOutputBytes {
+						if blockSize > self.maxOutputBytes - self.output.Len() {
 							return .Err(.OutputLimitExceeded(self.output.Len() + blockSize, self.maxOutputBytes))
 						}
 						let val = self.buf[self.pos + 3]
@@ -881,8 +888,12 @@ def StreamDecoder {
 						if info.windowSize > MAX_WINDOW_SIZE {
 							return .Err(.WindowSizeTooLarge(info.windowSize))
 						}
-						if info.hasContentSize && self.output.Len() + info.contentSize > self.maxOutputBytes {
-							return .Err(.OutputLimitExceeded(self.output.Len() + info.contentSize, self.maxOutputBytes))
+						if info.hasContentSize && info.contentSize > self.maxOutputBytes - self.output.Len() {
+							let got = if info.contentSize > 9223372036854775807 - self.output.Len() { 9223372036854775807 } else { self.output.Len() + info.contentSize }
+							return .Err(.OutputLimitExceeded(got, self.maxOutputBytes))
+						}
+						if info.hasContentSize && info.contentSize > 0 && info.contentSize <= 65536 {
+							self.output.Reserve(info.contentSize)
 						}
 						self.inFrame = true
 						self.frameBlocksDone = false

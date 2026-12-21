@@ -1,6 +1,6 @@
 //! RFC 8878 Finite State Entropy (FSE) tables, bitstream readers/writers, and sequence code tables.
 
-import core.atomic
+import std.sync
 
 // ============================================================================
 // Forward Bitstream Reader (LSB-first, used for FSE distribution headers)
@@ -164,7 +164,12 @@ struct BackwardBitWriter {
 
 def BackwardBitWriter {
 	fun New() -> BackwardBitWriter {
-		BackwardBitWriter{ out: []; bitBuf: 0 as U64; bufBits: 0 }
+		BackwardBitWriter.NewWithCapacity(0)
+	}
+
+	fun NewWithCapacity(cap: I64) -> BackwardBitWriter {
+		let out = if cap > 0 { List[U8].WithCapacity(cap) } else { List[U8].New() }
+		BackwardBitWriter{ out: out; bitBuf: 0 as U64; bufBits: 0 }
 	}
 
 	fun WriteBits(var self, val: I64, n: I64) {
@@ -229,9 +234,9 @@ fun BuildFseDecTable(norm: List[I64], accuracyLog: I64) -> FseDecTable ! ZstdErr
 	let step = (tableSize >> 1) + (tableSize >> 3) + 3
 	var highThreshold = tableSize - 1
 
-	let symbols: List[I64] = []
-	let numBits: List[I64] = []
-	let baseline: List[I64] = []
+	let symbols = List[I64].WithCapacity(tableSize)
+	let numBits = List[I64].WithCapacity(tableSize)
+	let baseline = List[I64].WithCapacity(tableSize)
 	var i: I64 = 0
 	for i < tableSize {
 		symbols.Push(0)
@@ -241,7 +246,7 @@ fun BuildFseDecTable(norm: List[I64], accuracyLog: I64) -> FseDecTable ! ZstdErr
 	}
 
 	let numSyms = norm.Len()
-	let symbolNext: List[I64] = []
+	let symbolNext = List[I64].WithCapacity(numSyms)
 	var s: I64 = 0
 	for s < numSyms {
 		let p = norm[s]
@@ -311,7 +316,7 @@ fun DecodeFseTable(data: List[U8], start: I64, end: I64, maxSymbol: I64, maxLog:
 		return .Err(.CorruptFseTable("accuracy log ${accuracyLog} exceeds max ${maxLog}"))
 	}
 
-	let norm: List[I64] = []
+	let norm = List[I64].WithCapacity(maxSymbol + 1)
 	var idx: I64 = 0
 	for idx <= maxSymbol {
 		norm.Push(0)
@@ -403,16 +408,16 @@ fun BuildFseEncTable(dec: FseDecTable, maxSymbol: I64) -> FseEncTable {
 	let numSyms = maxSymbol + 1
 	let total = numSyms * tableSize
 
-	let firstState: List[I64] = []
+	let firstState = List[I64].WithCapacity(numSyms)
 	var s: I64 = 0
 	for s < numSyms {
 		firstState.Push(-1)
 		s += 1
 	}
 
-	let prevState: List[I64] = []
-	let emitBits: List[I64] = []
-	let emitNbBits: List[I64] = []
+	let prevState = List[I64].WithCapacity(total)
+	let emitBits = List[I64].WithCapacity(total)
+	let emitNbBits = List[I64].WithCapacity(total)
 	var k: I64 = 0
 	for k < total {
 		prevState.Push(0)
@@ -563,13 +568,8 @@ struct ZstdStaticTables {
 	ofEnc: FseEncTable
 }
 
-let ZSTD_STATIC_LOCK: atomic.I64 = atomic.I64.New(0)
-
 /// Returns process-wide cached predefined FSE encode/decode tables and LL/ML code tables,
-/// lazily initializing them once under an atomic spinlock.
-
-unsafe var ZSTD_STATIC_CACHE: ?ZstdStaticTables = .None
-
+/// lazily initializing them once through `std.sync.Once` (no atomic spinlock cache).
 fun BuildZstdStaticTables() -> ZstdStaticTables {
 	let llDec = match BuildFseDecTable(PredefinedLlNorm(), 6) {
 		.Ok(t) => t
@@ -601,26 +601,8 @@ fun BuildZstdStaticTables() -> ZstdStaticTables {
 	}
 }
 
+let ZSTD_STATIC_ONCE: sync.Once[ZstdStaticTables] = sync.Once[ZstdStaticTables].New()
+
 fun ZstdStaticTablesGet() -> ZstdStaticTables {
-	var spins: I64 = 0
-	for !ZSTD_STATIC_LOCK.CompareExchange(0 as I64, 1 as I64) {
-		spins += 1
-		if spins > 100000000 {
-			panic "zstd: static table cache lock timeout"
-		}
-	}
-	defer {
-		ZSTD_STATIC_LOCK.Store(0 as I64)
-	}
-	let cached = unsafe { ZSTD_STATIC_CACHE }
-	match cached {
-		.Some(t) => t
-		.None => {
-			let t = BuildZstdStaticTables()
-			unsafe {
-				ZSTD_STATIC_CACHE = .Some(t)
-			}
-			t
-		}
-	}
+	ZSTD_STATIC_ONCE.GetOrInit(() => BuildZstdStaticTables())
 }

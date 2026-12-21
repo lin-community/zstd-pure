@@ -13,9 +13,8 @@ struct HuffmanDecTable {
 fun DecodeHuffmanTable(data: List[U8], start: I64, end: I64) -> struct(HuffmanDecTable, I64) ! ZstdError {
 	if start >= end { return .Err(.UnexpectedEof("Huffman header byte")) }
 	let headerByte = data[start] as I64
-	let weights: List[I64] = []
 	var bytesConsumed: I64 = 0
-
+	var weights = List[I64].WithCapacity(0)
 	if headerByte >= 128 {
 		// Direct 4-bit representation (RFC 8878 §4.2.1.2)
 		let numWeights = headerByte - 127
@@ -23,6 +22,7 @@ fun DecodeHuffmanTable(data: List[U8], start: I64, end: I64) -> struct(HuffmanDe
 		if start + 1 + payloadBytes > end {
 			return .Err(.UnexpectedEof("direct Huffman weights"))
 		}
+		weights = List[I64].WithCapacity(numWeights)
 		var i: I64 = 0
 		for i < numWeights {
 			let b = data[start + 1 + i / 2] as I64
@@ -40,6 +40,7 @@ fun DecodeHuffmanTable(data: List[U8], start: I64, end: I64) -> struct(HuffmanDe
 		if compSize == 0 || start + 1 + compSize > end {
 			return .Err(.CorruptHuffmanTable("invalid FSE-compressed weights size ${compSize}"))
 		}
+		weights = List[I64].WithCapacity(255)
 		let fseStart = start + 1
 		let fseEnd = start + 1 + compSize
 		let fseRes = try DecodeFseTable(data, fseStart, fseEnd, 12, 6)
@@ -134,8 +135,8 @@ fun BuildHuffmanDecTable(weights: List[I64]) -> HuffmanDecTable ! ZstdError {
 	let lastWeight = HighBit(leftOver) + 1
 	weights.Push(lastWeight)
 
-	let rankCount: List[I64] = []
-	let rankIdx: List[I64] = []
+	let rankCount = List[I64].WithCapacity(maxBits + 2)
+	let rankIdx = List[I64].WithCapacity(maxBits + 2)
 	var w: I64 = 0
 	for w <= maxBits + 1 {
 		rankCount.Push(0)
@@ -164,8 +165,8 @@ fun BuildHuffmanDecTable(weights: List[I64]) -> HuffmanDecTable ! ZstdError {
 		return .Err(.CorruptHuffmanTable("Huffman canonical table sum mismatch"))
 	}
 
-	let tableSyms: List[U8] = []
-	let tableBits: List[I64] = []
+	let tableSyms = List[U8].WithCapacity(totalWeight)
+	let tableBits = List[I64].WithCapacity(totalWeight)
 	var t: I64 = 0
 	for t < totalWeight {
 		tableSyms.Push(0 as U8)
@@ -296,8 +297,8 @@ fun HuffmanHeapPop(heap: List[I64], weights: List[I64]) -> I64 {
 
 /// Builds canonical length-limited Huffman bit lengths (`<= maxBits`) via Kraft-adjusted heap tree.
 fun BuildLimitedBitLengths(freqs: Array[I64, 256], maxSym: I64, maxBits: I64) -> List[I64] {
-	let bitLens: List[I64] = []
-	let activeSyms: List[I64] = []
+	let bitLens = List[I64].WithCapacity(maxSym + 1)
+	let activeSyms = List[I64].WithCapacity(maxSym + 1)
 	var i: I64 = 0
 	for i <= maxSym {
 		bitLens.Push(0)
@@ -316,11 +317,12 @@ fun BuildLimitedBitLengths(freqs: Array[I64, 256], maxSym: I64, maxBits: I64) ->
 	}
 
 	// Build Huffman tree with a binary min-heap (O(n log n)) over active symbols
-	let nodeWeight: List[I64] = []
-	let nodeLeft: List[I64] = []
-	let nodeRight: List[I64] = []
-	let nodeSym: List[I64] = []
-	let heap: List[I64] = []
+	let treeCap = numActive * 2
+	let nodeWeight = List[I64].WithCapacity(treeCap)
+	let nodeLeft = List[I64].WithCapacity(treeCap)
+	let nodeRight = List[I64].WithCapacity(treeCap)
+	let nodeSym = List[I64].WithCapacity(treeCap)
+	let heap = List[I64].WithCapacity(treeCap)
 
 	i = 0
 	for i < numActive {
@@ -345,8 +347,10 @@ fun BuildLimitedBitLengths(freqs: Array[I64, 256], maxSym: I64, maxBits: I64) ->
 
 	// Compute depths iteratively from root
 	let root = heap[0]
-	let stackNode: List[I64] = [root]
-	let stackDepth: List[I64] = [0]
+	let stackNode = List[I64].WithCapacity(treeCap)
+	let stackDepth = List[I64].WithCapacity(treeCap)
+	stackNode.Push(root)
+	stackDepth.Push(0)
 	for stackNode.Len() > 0 {
 		let last = stackNode.Len() - 1
 		let n = stackNode[last]
@@ -489,9 +493,9 @@ fun TryEncodeHuffmanLiterals(literals: List[U8]) -> struct(Bool, List[U8], Bool)
 	if kraftSum != targetKraft { return .(false, [], false) }
 
 	// Compute weights (0..maxSym) and canonical prefix codes matching BuildHuffmanDecTable
-	let weights: List[I64] = []
-	let rankCount: List[I64] = []
-	let rankCode: List[I64] = []
+	let weights = List[I64].WithCapacity(maxSym + 1)
+	let rankCount = List[I64].WithCapacity(actualMaxBits + 2)
+	let rankCode = List[I64].WithCapacity(actualMaxBits + 2)
 	var w: I64 = 0
 	for w <= actualMaxBits + 1 {
 		rankCount.Push(0)
@@ -522,7 +526,7 @@ fun TryEncodeHuffmanLiterals(literals: List[U8]) -> struct(Bool, List[U8], Bool)
 		w += 1
 	}
 
-	let codes: List[I64] = []
+	let codes = List[I64].WithCapacity(maxSym + 1)
 	i = 0
 	for i <= maxSym {
 		let wt = weights[i]
@@ -536,7 +540,7 @@ fun TryEncodeHuffmanLiterals(literals: List[U8]) -> struct(Bool, List[U8], Bool)
 	}
 
 	// Build direct weight header: headerByte = 127 + numExplicitWeights, where numExplicitWeights = maxSym
-	let payload: List[U8] = []
+	let payload = List[U8].WithCapacity(n)
 	let numExplicit = maxSym
 	payload.Push((127 + numExplicit) as U8)
 	i = 0
@@ -549,7 +553,7 @@ fun TryEncodeHuffmanLiterals(literals: List[U8]) -> struct(Bool, List[U8], Bool)
 
 	// Encode streams: single stream if n < 1024, 4 streams if n >= 1024
 	if n < 1024 {
-		var bw = BackwardBitWriter.New()
+		var bw = BackwardBitWriter.NewWithCapacity(n + 16)
 		var p = n - 1
 		for p >= 0 {
 			let b = literals[p] as I64
@@ -557,9 +561,7 @@ fun TryEncodeHuffmanLiterals(literals: List[U8]) -> struct(Bool, List[U8], Bool)
 			p -= 1
 		}
 		let stream = bw.Finish()
-		for b in stream {
-			payload.Push(b)
-		}
+		AppendSlice(payload, stream, 0, stream.Len())
 		if payload.Len() + 4 >= n { return .(false, [], false) }
 		return .(true, payload, false)
 	}
@@ -568,12 +570,13 @@ fun TryEncodeHuffmanLiterals(literals: List[U8]) -> struct(Bool, List[U8], Bool)
 	let segSize = (n + 3) / 4
 	let segStarts: List[I64] = [0, segSize, segSize * 2, segSize * 3]
 	let segEnds: List[I64] = [segSize, segSize * 2, segSize * 3, n]
-	let streams: List[List[U8]] = []
+	let streams = List[List[U8]].WithCapacity(4)
 	var sIdx: I64 = 0
 	for sIdx < 4 {
-		var bw = BackwardBitWriter.New()
-		var p = segEnds[sIdx] - 1
 		let sStart = segStarts[sIdx]
+		let sEnd = segEnds[sIdx]
+		var bw = BackwardBitWriter.NewWithCapacity(sEnd - sStart + 16)
+		var p = sEnd - 1
 		for p >= sStart {
 			let b = literals[p] as I64
 			bw.WriteBits(codes[b], bitLens[b])
@@ -590,9 +593,7 @@ fun TryEncodeHuffmanLiterals(literals: List[U8]) -> struct(Bool, List[U8], Bool)
 	PushLeU16(payload, streams[2].Len())
 	sIdx = 0
 	for sIdx < 4 {
-		for b in streams[sIdx] {
-			payload.Push(b)
-		}
+		AppendSlice(payload, streams[sIdx], 0, streams[sIdx].Len())
 		sIdx += 1
 	}
 
