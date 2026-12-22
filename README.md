@@ -25,7 +25,7 @@ Add `zstd-pure` to your `lin.toml` (using an identifier alias since the package 
 
 ```toml
 [dependencies]
-zstd = { pkg = "lin-community/zstd-pure", version = "0.1.0" }
+zstd = { pkg = "lin-community/zstd-pure", version = "0.1.4" }
 ```
 
 ```bash
