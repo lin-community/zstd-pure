@@ -272,23 +272,24 @@ fun HuffmanHeapPush(heap: List[I64], weights: List[I64], node: I64) {
 /// Min-heap pop returning the lightest Huffman node index.
 fun HuffmanHeapPop(heap: List[I64], weights: List[I64]) -> I64 {
 	let top = heap[0]
-	let last = heap.Pop()
-	if heap.Len() > 0 {
-		heap.Set(0, last)
-		var idx: I64 = 0
-		for true {
-			let l = idx * 2 + 1
-			if l >= heap.Len() { break }
-			let r = l + 1
-			var smallest = l
-			if r < heap.Len() && weights[heap[r]] < weights[heap[l]] {
-				smallest = r
+	if let .Some(last) = heap.Pop() {
+		if heap.Len() > 0 {
+			heap.Set(0, last)
+			var idx: I64 = 0
+			for true {
+				let l = idx * 2 + 1
+				if l >= heap.Len() { break }
+				let r = l + 1
+				var smallest = l
+				if r < heap.Len() && weights[heap[r]] < weights[heap[l]] {
+					smallest = r
+				}
+				if weights[heap[idx]] <= weights[heap[smallest]] { break }
+				let tmp = heap[idx]
+				heap.Set(idx, heap[smallest])
+				heap.Set(smallest, tmp)
+				idx = smallest
 			}
-			if weights[heap[idx]] <= weights[heap[smallest]] { break }
-			let tmp = heap[idx]
-			heap.Set(idx, heap[smallest])
-			heap.Set(smallest, tmp)
-			idx = smallest
 		}
 	}
 	top
