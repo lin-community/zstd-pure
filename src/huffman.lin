@@ -273,7 +273,12 @@ fun HuffmanHeapPush(heap: List[I64], weights: List[I64], node: I64) {
 /// Min-heap pop returning the lightest Huffman node index.
 fun HuffmanHeapPop(heap: List[I64], weights: List[I64]) -> I64 {
 	let top = heap[0]
-	let last = heap.Pop()
+	// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-053 — 0.20.0 List.Pop() returns ?T and
+	// List.Set silently accepts Option as T; unwrap explicitly so Option bits never enter List[I64].
+	let last = match heap.Pop() {
+		.Some(v) => v
+		.None => panic "zstd: Huffman heap pop underflow"
+	}
 	if heap.Len() > 0 {
 		heap.Set(0, last)
 		var idx: I64 = 0

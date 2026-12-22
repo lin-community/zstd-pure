@@ -90,7 +90,7 @@ struct EncodedSeq {
 	ofExBits: I64
 }
 
-fun EncodeSequencesSection(out: List[U8], seqLl: List[I64], seqMl: List[I64], seqOfVal: List[I64], llBase: List[I64], llExtra: List[I64], mlBase: List[I64], mlExtra: List[I64], predLlEnc: FseEncTable, predOfEnc: FseEncTable, predMlEnc: FseEncTable) {
+fun EncodeSequencesSection(out: List[U8], seqLl: List[I64], seqMl: List[I64], seqOfVal: List[I64], llBase: Slice[I64], llExtra: Slice[I64], mlBase: Slice[I64], mlExtra: Slice[I64], predLlEnc: FseEncTable, predOfEnc: FseEncTable, predMlEnc: FseEncTable) {
 	let numSeq = seqLl.Len()
 	if numSeq == 0 {
 		out.Push(0 as U8)
@@ -558,7 +558,7 @@ fun BuildLzBlock(data: List[U8], blockStart: I64, blockEnd: I64, windowSize: I64
 	}
 }
 
-fun EncodeLiteralsAndSequences(literals: List[U8], seqLl: List[I64], seqMl: List[I64], seqOfVal: List[I64], llBase: List[I64], llExtra: List[I64], mlBase: List[I64], mlExtra: List[I64], predLlEnc: FseEncTable, predOfEnc: FseEncTable, predMlEnc: FseEncTable) -> List[U8] {
+fun EncodeLiteralsAndSequences(literals: List[U8], seqLl: List[I64], seqMl: List[I64], seqOfVal: List[I64], llBase: Slice[I64], llExtra: Slice[I64], mlBase: Slice[I64], mlExtra: Slice[I64], predLlEnc: FseEncTable, predOfEnc: FseEncTable, predMlEnc: FseEncTable) -> List[U8] {
 	let blkBuf = List[U8].WithCapacity(literals.Len() + seqLl.Len() * 4 + 16)
 	// Encode Literals Section (RLE > Huffman > Raw)
 	if literals.Len() >= 4 && IsAllSameByte(literals, 0, literals.Len()) {
