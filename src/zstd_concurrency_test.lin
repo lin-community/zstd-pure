@@ -10,7 +10,7 @@ fun TestConcurrentCompressDecompressStaticTables(t: ^testing.Test) {
 	var rec: I64 = 0
 	for rec < 64 {
 		sb.Append("concurrent_record_")
-		sb.Append(I64ToString(rec))
+		sb.Append(rec.ToString())
 		sb.Append(": pure-lin zstandard static table initialization payload.\n")
 		rec += 1
 	}

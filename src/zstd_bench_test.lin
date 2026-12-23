@@ -7,7 +7,7 @@ fun ZstdBenchText(n: I64) -> List[U8] {
 	var i: I64 = 0
 	for i < n {
 		sb.Append("record_")
-		sb.Append(I64ToString(i % 1000))
+		sb.Append((i % 1000).ToString())
 		sb.Append(": zstandard pure-lin benchmark payload; repeated structured log line.\n")
 		i += 1
 	}
