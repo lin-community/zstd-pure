@@ -1,6 +1,20 @@
 //! Pure-Lin RFC 8878 Zstandard (zstd) compression and decompression library.
 
 import core.bits as bits
+import core.cpu as cpu
+import core.simd as simd
+
+@NoGC
+@Inline
+fun HasSimd32() -> Bool {
+	BuildTarget.ARCH == .X86_64 && cpu.Has(.Avx2)
+}
+
+@NoGC
+@Inline
+fun HasSimd16() -> Bool {
+	BuildTarget.ARCH == .X86_64 && cpu.Has(.Sse42) || BuildTarget.ARCH == .AArch64 && cpu.Has(.Asimd)
+}
 
 /// RFC 8878 Zstandard frame magic number (`0xFD2FB528`, little-endian `28 B5 2F FD`).
 pub const ZSTD_MAGIC: U32 = 0xFD2FB528 as U32
@@ -129,9 +143,9 @@ pub fun BytesToString(bytes: List[U8]) -> String {
 	String.FromBytes(bytes[0..bytes.Len()])
 }
 
-/// Returns `true` if `a` and `b` have identical length and byte contents.
+/// Scalar byte-slice equality reference implementation.
 @NoGC
-pub fun EqualBytes(a: List[U8], b: List[U8]) -> Bool {
+fun EqualBytesScalar(a: List[U8], b: List[U8]) -> Bool {
 	if a.Len() != b.Len() { return false }
 	var i: I64 = 0
 	for i < a.Len() {
@@ -141,12 +155,63 @@ pub fun EqualBytes(a: List[U8], b: List[U8]) -> Bool {
 	true
 }
 
+/// Returns `true` if `a` and `b` have identical length and byte contents.
+@NoGC
+pub fun EqualBytes(a: List[U8], b: List[U8]) -> Bool {
+	let n = a.Len()
+	if n != b.Len() { return false }
+	if n == 0 { return true }
+	if n >= 16 && (HasSimd32() || HasSimd16()) {
+		let use32 = HasSimd32()
+		var i: I64 = 0
+		fixed (a) {
+			fixed (b) {
+				unsafe {
+					let pa = a.AsPtr()
+					let pb = b.AsPtr()
+					if use32 {
+						for i + 32 <= n {
+							let va = simd.U8x32.Load(pa + i)
+							let vb = simd.U8x32.Load(pb + i)
+							if va.EqMask(vb) != 0xFFFFFFFFu32 { return false }
+							i += 32
+						}
+					}
+					for i + 16 <= n {
+						let va = simd.U8x16.Load(pa + i)
+						let vb = simd.U8x16.Load(pb + i)
+						if va.EqMask(vb) != 0xFFFFu32 { return false }
+						i += 16
+					}
+					for i < n {
+						if pa[i] != pb[i] { return false }
+						i += 1
+					}
+					return true
+				}
+			}
+		}
+	}
+	EqualBytesScalar(a, b)
+}
+
 /// Appends `count` bytes from `src[start..start+count]` to `dst`.
 pub fun AppendSlice(dst: List[U8], src: List[U8], start: I64, count: I64) {
 	if count <= 0 { return }
 	// Reserve before slicing so self-append never invalidates the source view if growth reallocates.
 	dst.Reserve(count)
 	dst.AppendSlice(src[start..start + count])
+}
+
+/// Scalar byte-fill fallback used by `AppendRepeated` and differential tests.
+fun AppendRepeatedScalar(dst: List[U8], val: U8, count: I64) {
+	if count <= 0 { return }
+	dst.Reserve(count)
+	var i: I64 = 0
+	for i < count {
+		dst.Push(val)
+		i += 1
+	}
 }
 
 /// Appends `count` copies of byte `val` to `dst`.
@@ -158,8 +223,21 @@ pub fun AppendRepeated(dst: List[U8], val: U8, count: I64) {
 	fixed (dst) {
 		unsafe {
 			let p = dst.AsPtr()
-			let pattern = val as U64 * 0x0101010101010101 as U64
 			var i: I64 = 0
+			if count >= 32 && HasSimd32() {
+				let vec = simd.U8x32.Splat(val)
+				for i + 32 <= count {
+					vec.Store(p + oldLen + i)
+					i += 32
+				}
+			} else if count >= 16 && HasSimd16() {
+				let vec = simd.U8x16.Splat(val)
+				for i + 16 <= count {
+					vec.Store(p + oldLen + i)
+					i += 16
+				}
+			}
+			let pattern = val as U64 * 0x0101010101010101 as U64
 			for i + 8 <= count {
 				bits.WriteU64LE(p, oldLen + i, pattern)
 				i += 8

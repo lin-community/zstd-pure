@@ -1,7 +1,22 @@
 //! RFC 8878 Zstandard frame inspection and full decompression engine.
 
+/// Scalar LZ77 match copy reference implementation.
+fun CopyMatchBytesScalar(output: List[U8], offset: I64, matchLen: I64) {
+	if matchLen <= 0 { return }
+	let oldLen = output.Len()
+	if offset <= 0 || offset > oldLen { return }
+	output.Reserve(matchLen)
+	var copied: I64 = 0
+	for copied < matchLen {
+		let srcIdx = output.Len() - offset
+		output.Push(output[srcIdx])
+		copied += 1
+	}
+}
+
 /// Copies an LZ77 match of length `matchLen` from `output.Len() - offset` to the end of `output`.
-/// Uses 8-byte unrolled copies when `offset >= 8` (non-overlapping within each chunk).
+/// Dispatches to `core.simd.U8x32` (AVX2, `offset >= 32`) / `core.simd.U8x16` (SSE4.2 / ARM64 ASIMD, `offset >= 16`),
+/// then 8-byte unrolled copies when `offset >= 8`, with a byte loop preserving overlapping copies.
 fun CopyMatchBytes(output: List[U8], offset: I64, matchLen: I64) {
 	if matchLen <= 0 { return }
 	let oldLen = output.Len()
@@ -13,6 +28,19 @@ fun CopyMatchBytes(output: List[U8], offset: I64, matchLen: I64) {
 		unsafe {
 			let p = output.AsPtr()
 			var copied: I64 = 0
+			if offset >= 32 && matchLen >= 32 && HasSimd32() {
+				for copied + 32 <= matchLen {
+					let v = simd.U8x32.Load(p + srcBase + copied)
+					v.Store(p + oldLen + copied)
+					copied += 32
+				}
+			} else if offset >= 16 && matchLen >= 16 && HasSimd16() {
+				for copied + 16 <= matchLen {
+					let v = simd.U8x16.Load(p + srcBase + copied)
+					v.Store(p + oldLen + copied)
+					copied += 16
+				}
+			}
 			if offset >= 8 {
 				for copied + 8 <= matchLen {
 					let dst = oldLen + copied

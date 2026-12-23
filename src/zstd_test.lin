@@ -919,3 +919,114 @@ fun TestAppendSliceSelfAliasingAndReserve(t: ^testing.Test) {
 	t.Equal(noop.Len(), 1)
 	t.Assert(EqualBytes(noop, wantNoop), "zero/negative count must not modify destination")
 }
+
+@Test
+fun TestSimdDifferentialVsScalar(t: ^testing.Test) {
+	// 1. EqualBytes vs EqualBytesScalar across lengths 0..97 and single-byte flips.
+	let lengths: List[I64] = [0, 1, 3, 7, 8, 15, 16, 17, 31, 32, 33, 47, 48, 63, 64, 65, 97]
+	for n in lengths {
+		let a: List[U8] = []
+		let b: List[U8] = []
+		var i: I64 = 0
+		for i < n {
+			let v = (i * 37 + 11 & 0xFF) as U8
+			a.Push(v)
+			b.Push(v)
+			i += 1
+		}
+		t.Equal(EqualBytes(a, b), EqualBytesScalar(a, b), "EqualBytes match len=${n}")
+		var flip: I64 = 0
+		for flip < n {
+			b.Set(flip, (b[flip] as I64 ^ 0x5A) as U8)
+			t.Equal(EqualBytes(a, b), EqualBytesScalar(a, b), "EqualBytes diff len=${n} pos=${flip}")
+			b.Set(flip, (b[flip] as I64 ^ 0x5A) as U8)
+			flip += 1
+		}
+	}
+
+	// 2. MatchLenAt vs MatchLenAtScalar across boundary lengths and mismatch positions.
+	let matchLens: List[I64] = [0, 1, 3, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 128]
+	for m in matchLens {
+		let buf: List[U8] = []
+		var k: I64 = 0
+		for k < m + 40 {
+			buf.Push((k * 13 + 7 & 0xFF) as U8)
+			k += 1
+		}
+		// Copy a matching window starting at index 40 (offset 40).
+		let limit = 40 + m
+		k = 0
+		for k < m {
+			buf.Set(40 + k, buf[k])
+			k += 1
+		}
+		t.Equal(MatchLenAt(buf, 0, 40, limit), MatchLenAtScalar(buf, 0, 40, limit), "MatchLenAt full len=${m}")
+		var pos: I64 = 0
+		for pos < m {
+			buf.Set(40 + pos, (buf[40 + pos] as I64 ^ 0x01) as U8)
+			t.Equal(MatchLenAt(buf, 0, 40, limit), MatchLenAtScalar(buf, 0, 40, limit), "MatchLenAt diff len=${m} pos=${pos}")
+			buf.Set(40 + pos, (buf[40 + pos] as I64 ^ 0x01) as U8)
+			pos += 1
+		}
+	}
+	// Overlapping match comparison (offset < 32).
+	let ov: List[U8] = []
+	var oi: I64 = 0
+	for oi < 140 {
+		ov.Push(0x41 as U8)
+		oi += 1
+	}
+	ov.Set(105, 0x42 as U8)
+	let ovOffsets: List[I64] = [1, 3, 7, 8, 15, 16, 17, 31, 32, 33]
+	for off in ovOffsets {
+		t.Equal(MatchLenAt(ov, 10, 10 + off, ov.Len()), MatchLenAtScalar(ov, 10, 10 + off, ov.Len()), "MatchLenAt overlap off=${off}")
+	}
+
+	// 3. IsAllSameByte vs IsAllSameByteScalar across lengths and single-byte flips.
+	for n in lengths {
+		let same: List[U8] = []
+		var si: I64 = 0
+		for si < n {
+			same.Push(0x7E as U8)
+			si += 1
+		}
+		t.Equal(IsAllSameByte(same, 0, n), IsAllSameByteScalar(same, 0, n), "IsAllSameByte all len=${n}")
+		var fp: I64 = 0
+		for fp < n {
+			same.Set(fp, 0x7F as U8)
+			t.Equal(IsAllSameByte(same, 0, n), IsAllSameByteScalar(same, 0, n), "IsAllSameByte flip len=${n} pos=${fp}")
+			same.Set(fp, 0x7E as U8)
+			fp += 1
+		}
+	}
+
+	// 4. AppendRepeated vs AppendRepeatedScalar across counts and non-zero prefixes.
+	let repCounts: List[I64] = [0, 1, 7, 8, 15, 16, 17, 31, 32, 33, 64, 130]
+	for cnt in repCounts {
+		let d1: List[U8] = [0x11 as U8, 0x22 as U8, 0x33 as U8]
+		let d2: List[U8] = [0x11 as U8, 0x22 as U8, 0x33 as U8]
+		AppendRepeated(d1, 0xAB as U8, cnt)
+		AppendRepeatedScalar(d2, 0xAB as U8, cnt)
+		t.Assert(EqualBytesScalar(d1, d2), "AppendRepeated mismatch cnt=${cnt}")
+	}
+
+	// 5. CopyMatchBytes vs CopyMatchBytesScalar across overlapping and non-overlapping offsets.
+	let copyOffsets: List[I64] = [1, 2, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 64]
+	let copyLens: List[I64] = [0, 1, 3, 7, 8, 15, 16, 17, 31, 32, 33, 65, 129]
+	for off in copyOffsets {
+		for mlen in copyLens {
+			let out1: List[U8] = []
+			let out2: List[U8] = []
+			var pi: I64 = 0
+			for pi < 70 {
+				let b = (pi * 29 + 5 & 0xFF) as U8
+				out1.Push(b)
+				out2.Push(b)
+				pi += 1
+			}
+			CopyMatchBytes(out1, off, mlen)
+			CopyMatchBytesScalar(out2, off, mlen)
+			t.Assert(EqualBytesScalar(out1, out2), "CopyMatchBytes mismatch off=${off} len=${mlen}")
+		}
+	}
+}

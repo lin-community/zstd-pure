@@ -54,7 +54,7 @@ fun Hash4(data: List[U8], pos: I64, hashBits: I64, hashMask: I64) -> I64 {
 	(h & hashMask as U64) as I64
 }
 
-fun MatchLenAt(data: List[U8], a: I64, b: I64, limit: I64) -> I64 {
+fun MatchLenAtScalar(data: List[U8], a: I64, b: I64, limit: I64) -> I64 {
 	let maxLen = limit - b
 	var len: I64 = 0
 	for len + 8 <= maxLen {
@@ -67,7 +67,41 @@ fun MatchLenAt(data: List[U8], a: I64, b: I64, limit: I64) -> I64 {
 	len
 }
 
-fun IsAllSameByte(data: List[U8], start: I64, end: I64) -> Bool {
+fun MatchLenAt(data: List[U8], a: I64, b: I64, limit: I64) -> I64 {
+	let maxLen = limit - b
+	if maxLen >= 16 && a >= 0 && b >= 0 && limit <= data.Len() && a + maxLen <= data.Len() && (HasSimd32() || HasSimd16()) {
+		let use32 = HasSimd32()
+		var len: I64 = 0
+		fixed (data) {
+			unsafe {
+				let p = data.AsPtr()
+				if use32 {
+					for len + 32 <= maxLen {
+						let va = simd.U8x32.Load(p + a + len)
+						let vb = simd.U8x32.Load(p + b + len)
+						let mask = va.EqMask(vb)
+						if mask != 0xFFFFFFFFu32 { return len + bits.TrailingZeros32(~mask) }
+						len += 32
+					}
+				}
+				for len + 16 <= maxLen {
+					let va = simd.U8x16.Load(p + a + len)
+					let vb = simd.U8x16.Load(p + b + len)
+					let mask = va.EqMask(vb)
+					if mask != 0xFFFFu32 { return len + bits.TrailingZeros32(~mask) }
+					len += 16
+				}
+				for len < maxLen && p[a + len] == p[b + len] {
+					len += 1
+				}
+				return len
+			}
+		}
+	}
+	MatchLenAtScalar(data, a, b, limit)
+}
+
+fun IsAllSameByteScalar(data: List[U8], start: I64, end: I64) -> Bool {
 	if end - start < 2 { return false }
 	let first = data[start]
 	var i = start + 1
@@ -76,6 +110,41 @@ fun IsAllSameByte(data: List[U8], start: I64, end: I64) -> Bool {
 		i += 1
 	}
 	true
+}
+
+fun IsAllSameByte(data: List[U8], start: I64, end: I64) -> Bool {
+	let count = end - start
+	if count < 2 { return false }
+	if count >= 16 && start >= 0 && end <= data.Len() && (HasSimd32() || HasSimd16()) {
+		let first = data[start]
+		let use32 = HasSimd32()
+		var i = start
+		fixed (data) {
+			unsafe {
+				let p = data.AsPtr()
+				if use32 {
+					let needle32 = simd.U8x32.Splat(first)
+					for i + 32 <= end {
+						let chunk = simd.U8x32.Load(p + i)
+						if chunk.EqMask(needle32) != 0xFFFFFFFFu32 { return false }
+						i += 32
+					}
+				}
+				let needle16 = simd.U8x16.Splat(first)
+				for i + 16 <= end {
+					let chunk = simd.U8x16.Load(p + i)
+					if chunk.EqMask(needle16) != 0xFFFFu32 { return false }
+					i += 16
+				}
+				for i < end {
+					if p[i] != first { return false }
+					i += 1
+				}
+				return true
+			}
+		}
+	}
+	IsAllSameByteScalar(data, start, end)
 }
 
 struct EncodedSeq {

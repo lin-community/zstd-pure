@@ -25,7 +25,7 @@ Add `zstd-pure` to your `lin.toml` (using an identifier alias since the package 
 
 ```toml
 [dependencies]
-zstd = { pkg = "lin-community/zstd-pure", version = "0.1.4" }
+zstd = { pkg = "lin-community/zstd-pure", version = "0.2.0" }
 ```
 
 ```bash
@@ -105,7 +105,7 @@ pub fun Main() -> I64 {
 
 ## Performance & Sharing Notes
 
-- **Lin 0.20.0 kernels**: `src/types.lin` `AppendSlice` reserves once then appends through `List.AppendSlice` (self-append safe), `AppendRepeated` and decompression `CopyMatchBytes` fill via `fixed` + `unsafe SetLen`/pointer writes (no per-byte `Push` overhead), and XXH64 / LZ77 match kernels / byte readers are `@NoGC`.
+- **Lin 0.21.0 SIMD kernels**: `MatchLenAt`, `IsAllSameByte`, `EqualBytes`, `AppendRepeated`, and `CopyMatchBytes` dispatch to `core.simd.U8x32` (AVX2) / `core.simd.U8x16` (SSE4.2 / ARM64 ASIMD) gated via `core.cpu.Has(...)` with exact scalar fallbacks (`core.bits.TrailingZeros32` for first-mismatch offset); `AppendSlice` reserves once then appends through `List.AppendSlice` (self-append safe), and XXH64 / LZ77 match kernels / byte readers are `@NoGC`.
 - **Zero-allocation tables**: predefined FSE norm vectors and LL/ML base+extra bit tables are `.rodata` `Slice[I64]` constants (no per-call `List` allocation).
 - **Shared byte helpers (SH-2/SH-10)**: `StringToBytes`/`BytesToString`/`EqualBytes` remain local duplicates of the workspace `bytes` package; migration is blocked because `lin-community/bytes` is not yet published in the offline registry and `path` dependencies are not allowed.
 
