@@ -1,0 +1,209 @@
+def StreamDecoder {
+	/// Returns `true` while a standard frame is partially decoded.
+	pub fun IsFrameActive(self) -> Bool {
+		self.inFrame
+	}
+
+	/// Number of decoded bytes currently available via `TakeOutput`.
+	pub fun PendingOutputLen(self) -> I64 {
+		self.output.Len() - self.drainPos
+	}
+
+	/// Resets all buffering and frame state while keeping `maxOutputBytes`.
+	pub fun Reset(var self) {
+		self.buf = []
+		self.pos = 0
+		self.output = []
+		self.drainPos = 0
+		self.fedBytes = 0
+		self.state = NewFrameDecoderState()
+		self.inFrame = false
+		self.frameBlocksDone = false
+		self.frameStartOut = 0
+		self.frameWindowSize = 0
+		self.frameMaxBlockSize = 0
+		self.hasContentSize = false
+		self.contentSize = 0
+		self.hasChecksum = false
+	}
+
+	/// Returns newly decoded bytes since the last `TakeOutput`, without clearing internal frame state.
+	pub fun TakeOutput(var self) -> List[U8] {
+		let out = CopyByteRange(self.output, self.drainPos, self.output.Len())
+		self.drainPos = self.output.Len()
+		out
+	}
+
+	fun CompactPendingInput(var self) {
+		if self.pos > 0 && (self.pos >= 65536 || self.pos >= self.buf.Len()) {
+			let rest = CopyByteRange(self.buf, self.pos, self.buf.Len())
+			self.buf = rest
+			self.pos = 0
+		}
+	}
+
+	/// Feeds another input chunk, decoding all complete blocks/frames available so far.
+	pub fun Feed(var self, chunk: List[U8]) -> Unit ! ZstdError {
+		if self.maxOutputBytes < 0 {
+			return .Err(.OutputLimitExceeded(0, self.maxOutputBytes))
+		}
+		if chunk.Len() == 0 { return .Ok(.()) }
+		self.fedBytes += chunk.Len() as I64
+		AppendSlice(self.buf, chunk, 0, chunk.Len())
+		try self.DrainDecodable()
+		self.CompactPendingInput()
+		.Ok(.())
+	}
+
+	/// Signals end-of-stream and validates that it is non-empty and not truncated.
+	pub fun Finish(var self) -> Unit ! ZstdError {
+		try self.DrainDecodable()
+		self.CompactPendingInput()
+		if self.fedBytes == 0 { return .Err(.UnexpectedEof("empty input stream")) }
+		if self.inFrame || self.pos < self.buf.Len() {
+			return .Err(.UnexpectedEof("truncated zstd stream"))
+		}
+		.Ok(.())
+	}
+
+	/// Resets this decoder and decodes one complete stream from `data`.
+	pub fun Decode(var self, data: List[U8]) -> List[U8] ! ZstdError {
+		self.Reset()
+		try self.Feed(data)
+		try self.Finish()
+		.Ok(self.TakeOutput())
+	}
+
+	fun DrainDecodable(var self) -> Unit ! ZstdError {
+		for true {
+			if self.inFrame {
+				if self.frameBlocksDone {
+					if self.hasChecksum {
+						if self.pos + 4 > self.buf.Len() { return .Ok(.()) }
+						let expectedCsum = ReadLeU32(self.buf, self.pos)
+						let actualCsum = ContentChecksumRange(self.output, self.frameStartOut, self.output.Len())
+						if actualCsum != expectedCsum {
+							return .Err(.ChecksumMismatch(expectedCsum, actualCsum))
+						}
+						self.pos += 4
+					}
+					if self.hasContentSize {
+						let frameOutLen = self.output.Len() - self.frameStartOut
+						if frameOutLen != self.contentSize {
+							return .Err(.ContentSizeMismatch(self.contentSize, frameOutLen))
+						}
+					}
+					self.inFrame = false
+					self.frameBlocksDone = false
+					self.state = NewFrameDecoderState()
+					self.CompactPendingInput()
+				} else {
+					if self.pos + 3 > self.buf.Len() { return .Ok(.()) }
+					let bh = ReadLeU24(self.buf, self.pos)
+					let isLast = bh & 1 != 0
+					let blockType = bh >> 1 & 3
+					let blockSize = bh >> 3
+					if blockType == 0 {
+						// Raw_Block
+						if blockSize > self.frameMaxBlockSize {
+							return .Err(.BlockSizeExceeded(blockSize))
+						}
+						if self.pos + 3 + blockSize > self.buf.Len() { return .Ok(.()) }
+						if blockSize > self.maxOutputBytes - self.output.Len() {
+							return .Err(.OutputLimitExceeded(self.output.Len() + blockSize, self.maxOutputBytes))
+						}
+						AppendSlice(self.output, self.buf, self.pos + 3, blockSize)
+						self.pos += 3 + blockSize
+						if isLast {
+							self.frameBlocksDone = true
+						}
+					} else if blockType == 1 {
+						// RLE_Block
+						if blockSize > self.frameMaxBlockSize {
+							return .Err(.BlockSizeExceeded(blockSize))
+						}
+						if self.pos + 4 > self.buf.Len() { return .Ok(.()) }
+						if blockSize > self.maxOutputBytes - self.output.Len() {
+							return .Err(.OutputLimitExceeded(self.output.Len() + blockSize, self.maxOutputBytes))
+						}
+						let val = self.buf[self.pos + 3]
+						AppendRepeated(self.output, val, blockSize)
+						self.pos += 4
+						if isLast {
+							self.frameBlocksDone = true
+						}
+					} else if blockType == 2 {
+						// Compressed_Block
+						if blockSize > MAX_BLOCK_SIZE || blockSize > self.frameMaxBlockSize {
+							return .Err(.BlockSizeExceeded(blockSize))
+						}
+						if self.pos + 3 + blockSize > self.buf.Len() { return .Ok(.()) }
+						let blockStart = self.pos + 3
+						_ = try self.state.DecodeCompressedBlock(self.buf, blockStart, blockStart + blockSize, self.frameStartOut, self.frameWindowSize, self.frameMaxBlockSize, self.maxOutputBytes, self.output)
+						self.pos += 3 + blockSize
+						if isLast {
+							self.frameBlocksDone = true
+						}
+					} else {
+						return .Err(.ReservedBlockType)
+					}
+				}
+			} else {
+				if self.pos >= self.buf.Len() { return .Ok(.()) }
+				let info = match InspectFrameAt(self.buf, self.pos) {
+					.Ok(inf) => inf
+					.Err(e) => {
+						match e {
+							.UnexpectedEof(_) => return .Ok(.())
+							_ => return .Err(e)
+						}
+					}
+				}
+				match info.kind {
+					.Skippable => {
+						if info.skippableDataSize < 0 || self.pos + 8 + info.skippableDataSize > self.buf.Len() {
+							return .Ok(.())
+						}
+						self.pos += 8 + info.skippableDataSize
+					}
+					.Standard => {
+						if info.dictionaryId != 0 as U32 {
+							return .Err(.UnsupportedDictionary(info.dictionaryId))
+						}
+						if info.windowSize > MAX_WINDOW_SIZE {
+							return .Err(.WindowSizeTooLarge(info.windowSize))
+						}
+						if info.hasContentSize && info.contentSize > self.maxOutputBytes - self.output.Len() {
+							let got = if info.contentSize > 9223372036854775807 - self.output.Len() { 9223372036854775807 } else { self.output.Len() + info.contentSize }
+							return .Err(.OutputLimitExceeded(got, self.maxOutputBytes))
+						}
+						if info.hasContentSize && info.contentSize > 0 && info.contentSize <= 65536 {
+							self.output.Reserve(info.contentSize)
+						}
+						self.inFrame = true
+						self.frameBlocksDone = false
+						self.frameStartOut = self.output.Len()
+						self.frameWindowSize = info.windowSize
+						self.frameMaxBlockSize = if info.windowSize < MAX_BLOCK_SIZE { info.windowSize } else { MAX_BLOCK_SIZE }
+						self.hasContentSize = info.hasContentSize
+						self.contentSize = info.contentSize
+						self.hasChecksum = info.hasChecksum
+						self.state = NewFrameDecoderState()
+						self.pos += info.headerSize
+					}
+				}
+			}
+		}
+		.Ok(.())
+	}
+}
+
+/// Decompresses a stream supplied as an ordered list of input chunks using `StreamDecoder`.
+pub fun DecompressStreamChunks(chunks: List[List[U8]], maxOutputBytes: I64) -> List[U8] ! ZstdError {
+	var dec = NewStreamDecoder(maxOutputBytes)
+	for chunk in chunks {
+		try dec.Feed(chunk)
+	}
+	try dec.Finish()
+	.Ok(dec.TakeOutput())
+}

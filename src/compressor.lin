@@ -1,0 +1,248 @@
+//! Reusable `Compressor` and `Decompressor` contexts for zero-churn repeated Zstd frames.
+//!
+//! Avoids reallocating the LZ77 hash/chain tables, literal scratch buffer, and sequence
+//! arrays on every `Compress` call while preserving full compatibility with one-shot APIs.
+
+/// Reusable Zstandard compression context.
+pub struct Compressor {
+	head: List[I64]
+	prev: List[I64]
+	literals: List[U8]
+	seqLl: List[I64]
+	seqMl: List[I64]
+	seqOfVal: List[I64]
+	blkBuf: List[U8]
+	llBase: Slice[I64]
+	llExtra: Slice[I64]
+	mlBase: Slice[I64]
+	mlExtra: Slice[I64]
+	predLlEnc: FseEncTable
+	predOfEnc: FseEncTable
+	predMlEnc: FseEncTable
+}
+
+def Compressor {
+	/// Creates a reusable `Compressor` with preallocated tables sized for typical blocks.
+	pub fun New() -> Compressor {
+		Compressor{
+			head: []
+			prev: []
+			literals: List[U8].WithCapacity(65536)
+			seqLl: List[I64].WithCapacity(4096)
+			seqMl: List[I64].WithCapacity(4096)
+			seqOfVal: List[I64].WithCapacity(4096)
+			blkBuf: List[U8].WithCapacity(65536)
+			llBase: LlBaseTable()
+			llExtra: LlExtraBitsTable()
+			mlBase: MlBaseTable()
+			mlExtra: MlExtraBitsTable()
+			predLlEnc: PredefinedLlEncTable()
+			predOfEnc: PredefinedOfEncTable()
+			predMlEnc: PredefinedMlEncTable()
+		}
+	}
+
+	fun ResetHashTables(var self, hashSize: I64, prevSize: I64) {
+		if self.head.Len() != hashSize {
+			self.head = List[I64].WithCapacity(hashSize)
+			var i: I64 = 0
+			for i < hashSize {
+				self.head.Push(-1)
+				i += 1
+			}
+		} else {
+			var i: I64 = 0
+			for i < hashSize {
+				self.head.Set(i, -1)
+				i += 1
+			}
+		}
+		if self.prev.Len() != prevSize {
+			self.prev = List[I64].WithCapacity(prevSize)
+			var i: I64 = 0
+			for i < prevSize {
+				self.prev.Push(-1)
+				i += 1
+			}
+		} else {
+			var i: I64 = 0
+			for i < prevSize {
+				self.prev.Set(i, -1)
+				i += 1
+			}
+		}
+	}
+
+	/// Compresses `data` into caller-supplied `out` (cleared first), reusing internal tables.
+	pub fun CompressInto(var self, data: List[U8], opts: CompressOptions, out: List[U8]) {
+		out.Clear()
+		let n = data.Len()
+		let level = if opts.level < 0 {
+			0
+		} else if opts.level > 19 {
+			19
+		} else {
+			opts.level
+		}
+		PushLeU32(out, ZSTD_MAGIC)
+		let windowSize = CompressorWindowSize(n, level, opts.writeContentSize)
+		WriteZstdFrameHeader(out, n, opts, windowSize)
+		if n == 0 {
+			PushLeU24(out, 1)
+			if opts.checksum {
+				PushLeU32(out, ContentChecksum(data))
+			}
+			return
+		}
+		let chainDepth = if level <= 1 {
+			4
+		} else if level <= 3 {
+			16
+		} else if level <= 6 {
+			48
+		} else if level <= 12 {
+			96
+		} else {
+			192
+		}
+		let useLazy = level >= 4
+		let wantPrevSize = if windowSize > 131072 { 524288 } else { 131072 }
+		var prevSize: I64 = 16
+		for prevSize < n && prevSize < wantPrevSize {
+			prevSize = prevSize << 1
+		}
+		if prevSize > wantPrevSize {
+			prevSize = wantPrevSize
+		}
+		let hashBits = CompHashBits(n)
+		let hashSize = 1 << hashBits
+		let hashMask = hashSize - 1
+		let prevMask = prevSize - 1
+		if level >= 1 && n >= 16 {
+			self.ResetHashTables(hashSize, prevSize)
+		}
+		var reps = RepOffsets{ rep1: 1; rep2: 4; rep3: 8 }
+		var blockStart: I64 = 0
+		for blockStart < n {
+			var blockEnd = blockStart + MAX_BLOCK_SIZE
+			if blockEnd > n {
+				blockEnd = n
+			}
+			let blockLen = blockEnd - blockStart
+			let lastBit = if blockEnd == n { 1 } else { 0 }
+			if IsAllSameByte(data, blockStart, blockEnd) {
+				PushLeU24(out, blockLen << 3 | 1 << 1 | lastBit)
+				out.Push(data[blockStart])
+				if level >= 1 && n >= 16 {
+					IndexRleBlockBoundaryHashes(data, blockStart, blockEnd, self.head, self.prev, hashBits, hashMask, prevMask)
+				}
+				blockStart = blockEnd
+				continue
+			}
+			if level == 0 || blockLen < 16 {
+				AppendRawBlock(out, data, blockStart, blockEnd, lastBit)
+				blockStart = blockEnd
+				continue
+			}
+			// Build LZ77 sequences reusing scratch buffers.
+			self.literals.Clear()
+			self.seqLl.Clear()
+			self.seqMl.Clear()
+			self.seqOfVal.Clear()
+			var tmpReps = RepOffsets{ rep1: reps.rep1; rep2: reps.rep2; rep3: reps.rep3 }
+			var anchor = blockStart
+			var pos = blockStart
+			for pos < blockEnd {
+				let curLitLen = pos - anchor
+				let m = FindBestMatch(data, pos, blockEnd, windowSize, chainDepth, self.head, self.prev, hashBits, hashMask, prevMask, curLitLen, tmpReps)
+				let bestLen = m.0
+				let bestOff = m.1
+				if useLazy && bestLen >= 3 && bestLen < 64 && pos + 1 < blockEnd {
+					InsertHash(data, pos, self.head, self.prev, hashBits, hashMask, prevMask)
+					let mNext = FindBestMatch(data, pos + 1, blockEnd, windowSize, chainDepth / 2, self.head, self.prev, hashBits, hashMask, prevMask, curLitLen + 1, tmpReps)
+					if mNext.0 >= bestLen + 2 {
+						pos += 1
+						continue
+					}
+				} else {
+					InsertHash(data, pos, self.head, self.prev, hashBits, hashMask, prevMask)
+				}
+				if bestLen >= 3 {
+					AppendSlice(self.literals, data, anchor, pos - anchor)
+					let ll = pos - anchor
+					let ofVal = tmpReps.EncodeOffsetAndUpdate(ll, bestOff)
+					self.seqLl.Push(ll)
+					self.seqMl.Push(bestLen)
+					self.seqOfVal.Push(ofVal)
+					var stepPos = pos + 1
+					let matchEnd = pos + bestLen
+					let idxLimit = if bestLen > 32 { pos + 32 } else { matchEnd }
+					for stepPos < idxLimit {
+						InsertHash(data, stepPos, self.head, self.prev, hashBits, hashMask, prevMask)
+						stepPos += 1
+					}
+					pos = matchEnd
+					anchor = pos
+				} else {
+					pos += 1
+				}
+			}
+			AppendSlice(self.literals, data, anchor, blockEnd - anchor)
+			self.blkBuf.Clear()
+			if self.literals.Len() >= 4 && IsAllSameByte(self.literals, 0, self.literals.Len()) {
+				WriteRawOrRleLiteralsHeader(self.blkBuf, 1, self.literals.Len())
+				self.blkBuf.Push(self.literals[0])
+			} else {
+				let huffRes = TryEncodeHuffmanLiterals(self.literals)
+				if huffRes.0 {
+					WriteCompressedLiteralsHeader(self.blkBuf, self.literals.Len(), huffRes.1.Len(), huffRes.2)
+					AppendSlice(self.blkBuf, huffRes.1, 0, huffRes.1.Len())
+				} else {
+					WriteRawOrRleLiteralsHeader(self.blkBuf, 0, self.literals.Len())
+					AppendSlice(self.blkBuf, self.literals, 0, self.literals.Len())
+				}
+			}
+			EncodeSequencesSection(self.blkBuf, self.seqLl, self.seqMl, self.seqOfVal, self.llBase, self.llExtra, self.mlBase, self.mlExtra, self.predLlEnc, self.predOfEnc, self.predMlEnc)
+			if self.blkBuf.Len() < blockLen {
+				PushLeU24(out, self.blkBuf.Len() << 3 | 2 << 1 | lastBit)
+				AppendSlice(out, self.blkBuf, 0, self.blkBuf.Len())
+				reps = tmpReps
+			} else {
+				AppendRawBlock(out, data, blockStart, blockEnd, lastBit)
+			}
+			blockStart = blockEnd
+		}
+		if opts.checksum {
+			PushLeU32(out, ContentChecksum(data))
+		}
+	}
+
+	/// Compresses `data` into a freshly allocated output buffer while reusing internal tables.
+	pub fun Compress(var self, data: List[U8], opts: CompressOptions) -> List[U8] {
+		let out = List[U8].WithCapacity(if data.Len() < 65536 { data.Len() + 32 } else { 65536 })
+		self.CompressInto(data, opts, out)
+		out
+	}
+}
+
+/// Reusable Zstandard decompression context (shares validated limits across frames).
+pub struct Decompressor {
+	maxOutputBytes: I64
+}
+
+def Decompressor {
+	/// Creates a reusable `Decompressor` with default limit (`128 MiB`).
+	pub fun New() -> Decompressor {
+		Decompressor{ maxOutputBytes: 134_217_728 }
+	}
+
+	/// Creates a reusable `Decompressor` with an explicit `maxOutputBytes` cap.
+	pub fun WithLimit(maxOutputBytes: I64) -> Decompressor {
+		Decompressor{ maxOutputBytes: maxOutputBytes }
+	}
+
+	/// Decompresses `data` enforcing `self.maxOutputBytes`.
+	pub fun Decompress(self, data: List[U8]) -> List[U8] ! ZstdError {
+		DecompressWithLimit(data, self.maxOutputBytes)
+	}
+}

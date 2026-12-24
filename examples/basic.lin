@@ -1,0 +1,16 @@
+import zstd_pure
+
+pub fun Main() -> I64 {
+	let data = zstd_pure.StringToBytes("hello reusable zstd compressor! hello reusable zstd compressor!")
+	var comp = zstd_pure.Compressor.New()
+	let out = comp.Compress(data, zstd_pure.CompressOptions{ level: 3 })
+	let dec = zstd_pure.Decompressor.New()
+	match dec.Decompress(out) {
+		.Ok(raw) => Println("raw=" + raw.Len().ToString() + " zstd=" + out.Len().ToString())
+		.Err(e) => {
+			Println("zstd error: " + e.ToString())
+			return 1
+		}
+	}
+	0
+}

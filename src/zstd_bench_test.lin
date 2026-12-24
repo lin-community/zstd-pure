@@ -94,3 +94,17 @@ fun BenchDecompressStreamText_64KB(b: ^testing.Bench) {
 	b.SetBytes(data.Len())
 	b.Iter(() => { b.Keep(DecompressStreamChunks(chunks, DEFAULT_MAX_OUTPUT_BYTES)) })
 }
+
+@Bench
+fun BenchCompressReuse_64KB_L3(b: ^testing.Bench) {
+	let data = ZstdBenchText(64)
+	let comp = box Compressor.New()
+	let opts = CompressOptions{ level: 3 }
+	let out = List[U8].WithCapacity(65536)
+	comp.CompressInto(data, opts, out)
+	b.SetBytes(data.Len())
+	b.Iter(() => {
+		comp.CompressInto(data, opts, out)
+		b.Keep(out.Len())
+	})
+}
