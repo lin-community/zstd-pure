@@ -1030,3 +1030,83 @@ fun TestSimdDifferentialVsScalar(t: ^testing.Test) {
 		}
 	}
 }
+
+@Test
+fun TestAdaptiveSkipRandomAndTextRatioGuard(t: ^testing.Test) {
+	// 1. Adaptive skip step progression and upper clamp.
+	t.Equal(IncompressibleStep(0), 1)
+	t.Equal(IncompressibleStep(63), 1)
+	t.Equal(IncompressibleStep(64), 2)
+	t.Equal(IncompressibleStep(128), 3)
+	t.Equal(IncompressibleStep(64 * 100), COMP_MAX_SKIP_STEP)
+
+	// 2. 16 KiB pseudo-random incompressible payload (round-trip + bounded raw fallback).
+	let rand = List[U8].WithCapacity(16384)
+	var rng: U64 = 0x9E3779B97F4A7C15 as U64
+	var i: I64 = 0
+	for i < 16384 {
+		rng = rng * 6364136223846793005 as U64 + 1442695040888963407 as U64
+		rand.Push((rng >> 33 & 0xFF as U64) as U8)
+		i += 1
+	}
+	let compRand = CompressLevel(rand, 3)
+	t.Assert(compRand.Len() <= rand.Len() + 20, "random frame grew beyond raw header overhead")
+	t.Assert(EqualBytes(MustDecompress(t, compRand), rand), "random 16 KiB round-trip mismatch")
+
+	// 3. Structured text payloads (round-trip + <= 0.5% compression ratio guard vs baseline).
+	let sb = StringBuilder.New()
+	i = 0
+	for i < 64 {
+		sb.Append("record_")
+		sb.Append((i % 1000).ToString())
+		sb.Append(": zstandard pure-lin benchmark payload; repeated structured log line.\n")
+		i += 1
+	}
+	let text = StringToBytes(sb.Build())
+	let compText3 = CompressLevel(text, 3)
+	let compText9 = CompressLevel(text, 9)
+	t.Assert(compText3.Len() <= 328, "text L3 compressed size regressed > 0.5%: ${compText3.Len()}")
+	t.Assert(compText9.Len() <= 328, "text L9 compressed size regressed > 0.5%: ${compText9.Len()}")
+	t.Assert(EqualBytes(MustDecompress(t, compText3), text), "text L3 round-trip mismatch")
+	t.Assert(EqualBytes(MustDecompress(t, compText9), text), "text L9 round-trip mismatch")
+
+	let logSmall = BuildExpectedLogSmall()
+	let compLog3 = CompressLevel(logSmall, 3)
+	t.Assert(compLog3.Len() <= 652, "log L3 compressed size regressed > 0.5%: ${compLog3.Len()}")
+	t.Assert(EqualBytes(MustDecompress(t, compLog3), logSmall), "log L3 round-trip mismatch")
+
+	// 4. Multi-block large text ratio guard (> 128 KiB).
+	let bigSb = StringBuilder.New()
+	i = 0
+	for i < 3200 {
+		bigSb.Append("block_boundary_test_record_")
+		bigSb.Append(Pad3Digits(i % 1000))
+		bigSb.Append(": payload=RFC8878_ZSTANDARD_PURE_LIN_OK;\n")
+		i += 1
+	}
+	let big = StringToBytes(bigSb.Build())
+	let compBig3 = CompressLevel(big, 3)
+	t.Assert(compBig3.Len() <= 3042, "big L3 compressed size regressed > 0.5%: ${compBig3.Len()}")
+	t.Assert(EqualBytes(MustDecompress(t, compBig3), big), "big L3 round-trip mismatch")
+
+	// 5. Mixed payload: 4 KiB random prefix followed by compressible text must reset skip stepping.
+	// Note: random bytes > 128 disable direct-weight Huffman for the shared block, so text emits
+	// raw literals + FSE sequences (~1.1 KiB) instead of ~326 B.
+	let mixed = List[U8].WithCapacity(4096 + text.Len())
+	AppendSlice(mixed, rand, 0, 4096)
+	AppendSlice(mixed, text, 0, text.Len())
+	let compMixed = CompressLevel(mixed, 3)
+	t.Assert(compMixed.Len() < 4096 + 1250, "adaptive skip failed to recover on text after random prefix: ${compMixed.Len()}")
+	t.Assert(EqualBytes(MustDecompress(t, compMixed), mixed), "mixed payload round-trip mismatch")
+
+	// 6. Reusable Compressor path matches ratio & round-trip on both random and text.
+	var comp = Compressor.New()
+	let out = List[U8].WithCapacity(16416)
+	let opts = CompressOptions{ level: 3 }
+	comp.CompressInto(rand, opts, out)
+	t.Assert(out.Len() <= rand.Len() + 20, "reusable random frame grew beyond raw header overhead")
+	t.Assert(EqualBytes(MustDecompress(t, out), rand), "reusable random round-trip mismatch")
+	comp.CompressInto(text, opts, out)
+	t.Assert(out.Len() <= 328, "reusable text L3 compressed size regressed > 0.5%: ${out.Len()}")
+	t.Assert(EqualBytes(MustDecompress(t, out), text), "reusable text round-trip mismatch")
+}

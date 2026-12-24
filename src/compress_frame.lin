@@ -40,6 +40,7 @@ fun BuildLzBlock(data: List[U8], blockStart: I64, blockEnd: I64, windowSize: I64
 
 	var anchor = blockStart
 	var pos = blockStart
+	var missCount: I64 = 0
 	for pos < blockEnd {
 		let curLitLen = pos - anchor
 		let m = FindBestMatch(data, pos, blockEnd, windowSize, chainDepth, head, prev, hashBits, hashMask, prevMask, curLitLen, tmpReps)
@@ -77,8 +78,11 @@ fun BuildLzBlock(data: List[U8], blockStart: I64, blockEnd: I64, windowSize: I64
 			}
 			pos = matchEnd
 			anchor = pos
+			missCount = 0
 		} else {
-			pos += 1
+			let step = IncompressibleStep(missCount)
+			missCount += step
+			pos += step
 		}
 	}
 

@@ -1,6 +1,6 @@
 [package]
 name = "zstd-pure"
-version = "0.2.2"
+version = "0.2.3"
 lin = ">=0.21.0"
 entry = "src"
 description = "Pure-Lin RFC 8878 Zstandard (zstd) compression and decompression library with XXH64 checksum support."

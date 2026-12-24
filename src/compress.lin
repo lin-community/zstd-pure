@@ -3,6 +3,23 @@
 
 const COMP_MAX_HASH_BITS: I64 = 15
 const COMP_MAX_HASH_SIZE: I64 = 32768
+const COMP_SKIP_STRENGTH: I64 = 6
+const COMP_MAX_SKIP_STEP: I64 = 64
+
+/// Returns the Zstd-style adaptive search step after `missCount` consecutive
+/// unmatched bytes, accelerating past incompressible regions while keeping
+/// `step == 1` during normal match-rich text compression.
+@NoGC
+@Inline
+fun IncompressibleStep(missCount: I64) -> I64 {
+	if missCount <= 0 { return 1 }
+	let step = 1 + (missCount >> COMP_SKIP_STRENGTH)
+	if step > COMP_MAX_SKIP_STEP {
+		COMP_MAX_SKIP_STEP
+	} else {
+		step
+	}
+}
 
 fun WriteRawOrRleLiteralsHeader(out: List[U8], litType: I64, regenSize: I64) {
 	if regenSize < 32 {
@@ -389,10 +406,14 @@ fun FindBestMatch(data: List[U8], pos: I64, blockEnd: I64, windowSize: I64, chai
 			}
 		}
 		if candOff > 0 && candOff <= pos && candOff <= windowSize {
-			let ml = MatchLenAt(data, pos - candOff, pos, blockEnd)
-			if ml >= 3 && ml > bestLen {
-				bestLen = ml
-				bestOff = candOff
+			let candPos = pos - candOff
+			if data[candPos + bestLen] == data[pos + bestLen] && data[candPos] == data[pos] && data[candPos + 1] == data[pos + 1] && data[candPos + 2] == data[pos + 2] {
+				let ml = MatchLenAt(data, candPos, pos, blockEnd)
+				if ml >= 3 && ml > bestLen {
+					bestLen = ml
+					bestOff = candOff
+					if bestLen >= 128 || bestLen >= maxAvail { break }
+				}
 			}
 		}
 		rIdx += 1
@@ -403,13 +424,14 @@ fun FindBestMatch(data: List[U8], pos: I64, blockEnd: I64, windowSize: I64, chai
 	}
 
 	// 2. Hash chain search (minimum match length 4 for non-repeat offsets)
-	let h = Hash4(data, pos, hashBits, hashMask)
+	let posTag = ReadLeU32(data, pos)
+	let h = (posTag as U64 * 2654435761 as U64 >> (32 - hashBits) as U64 & hashMask as U64) as I64
 	var cand = head[h]
 	var steps: I64 = 0
 	for cand >= 0 && steps < chainDepth {
 		let off = pos - cand
 		if off <= 0 || off > windowSize { break }
-		if data[cand + bestLen] == data[pos + bestLen] {
+		if data[cand + bestLen] == data[pos + bestLen] && ReadLeU32(data, cand) == posTag {
 			let ml = MatchLenAt(data, cand, pos, blockEnd)
 			if ml >= 4 {
 				// Prefer strictly longer match, or equal length if closer than non-repeat best
@@ -506,6 +528,34 @@ fun WriteZstdFrameHeader(out: List[U8], n: I64, opts: CompressOptions, windowSiz
 	}
 }
 
+fun FillI64MinusOne(dst: List[I64], count: I64) {
+	if count <= 0 { return }
+	dst.Clear()
+	dst.Reserve(count)
+	// SAFETY: `dst.Reserve(count)` guarantees capacity >= `count`, and the
+	// following `fixed` loop initializes every slot in `0..count` to `-1`.
+	unsafe dst.SetLen(count)
+	fixed (dst) {
+		// SAFETY: `dst` is pinned by `fixed` with length and capacity >= `count`;
+		// writes stay strictly inside `0..count`.
+		unsafe {
+			let p = dst.AsPtr()
+			var i: I64 = 0
+			for i + 4 <= count {
+				p[i] = -1
+				p[i + 1] = -1
+				p[i + 2] = -1
+				p[i + 3] = -1
+				i += 4
+			}
+			for i < count {
+				p[i] = -1
+				i += 1
+			}
+		}
+	}
+}
+
 fun NewCompHashTables(level: I64, n: I64, windowSize: I64) -> CompHashTables {
 	// Hash table for LZ77 (prev table sized to min(n, windowSize) rounded up to a power of two)
 	let wantPrevSize = if windowSize > 131072 { 524288 } else { 131072 }
@@ -523,16 +573,8 @@ fun NewCompHashTables(level: I64, n: I64, windowSize: I64) -> CompHashTables {
 	if level >= 1 && n >= 16 {
 		head = List[I64].WithCapacity(hashSize)
 		prev = List[I64].WithCapacity(prevSize)
-		var i: I64 = 0
-		for i < hashSize {
-			head.Push(-1)
-			i += 1
-		}
-		i = 0
-		for i < prevSize {
-			prev.Push(-1)
-			i += 1
-		}
+		FillI64MinusOne(head, hashSize)
+		FillI64MinusOne(prev, prevSize)
 	}
 	CompHashTables{
 		head: head

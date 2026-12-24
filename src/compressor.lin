@@ -51,32 +51,12 @@ def Compressor {
 	fun ResetHashTables(var self, hashSize: I64, prevSize: I64) {
 		if self.head.Len() != hashSize {
 			self.head = List[I64].WithCapacity(hashSize)
-			var i: I64 = 0
-			for i < hashSize {
-				self.head.Push(-1)
-				i += 1
-			}
-		} else {
-			var i: I64 = 0
-			for i < hashSize {
-				self.head.Set(i, -1)
-				i += 1
-			}
 		}
+		FillI64MinusOne(self.head, hashSize)
 		if self.prev.Len() != prevSize {
 			self.prev = List[I64].WithCapacity(prevSize)
-			var i: I64 = 0
-			for i < prevSize {
-				self.prev.Push(-1)
-				i += 1
-			}
-		} else {
-			var i: I64 = 0
-			for i < prevSize {
-				self.prev.Set(i, -1)
-				i += 1
-			}
 		}
+		FillI64MinusOne(self.prev, prevSize)
 	}
 
 	/// Compresses `data` into caller-supplied `out` (cleared first), reusing internal tables.
@@ -158,6 +138,7 @@ def Compressor {
 			var tmpReps = RepOffsets{ rep1: reps.rep1; rep2: reps.rep2; rep3: reps.rep3 }
 			var anchor = blockStart
 			var pos = blockStart
+			var missCount: I64 = 0
 			for pos < blockEnd {
 				let curLitLen = pos - anchor
 				let m = FindBestMatch(data, pos, blockEnd, windowSize, chainDepth, self.head, self.prev, hashBits, hashMask, prevMask, curLitLen, tmpReps)
@@ -189,8 +170,11 @@ def Compressor {
 					}
 					pos = matchEnd
 					anchor = pos
+					missCount = 0
 				} else {
-					pos += 1
+					let step = IncompressibleStep(missCount)
+					missCount += step
+					pos += step
 				}
 			}
 			AppendSlice(self.literals, data, anchor, blockEnd - anchor)
