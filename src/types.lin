@@ -166,6 +166,8 @@ pub fun EqualBytes(a: List[U8], b: List[U8]) -> Bool {
 		var i: I64 = 0
 		fixed (a) {
 			fixed (b) {
+				// SAFETY: both `a` and `b` are pinned by `fixed` with `a.Len() == b.Len() == n`;
+				// loop conditions keep `i + width <= n` for all SIMD loads and tail reads.
 				unsafe {
 					let pa = a.AsPtr()
 					let pb = b.AsPtr()
@@ -219,8 +221,12 @@ pub fun AppendRepeated(dst: List[U8], val: U8, count: I64) {
 	if count <= 0 { return }
 	let oldLen = dst.Len()
 	dst.Reserve(count)
+	// SAFETY: `dst.Reserve(count)` ensured capacity >= `oldLen + count`, and the
+	// immediately following `fixed` block initializes every byte in `oldLen..oldLen + count`.
 	unsafe dst.SetLen(oldLen + count)
 	fixed (dst) {
+		// SAFETY: `dst` is pinned by `fixed` with length and capacity >= `oldLen + count`;
+		// SIMD, U64, and tail stores write only within `oldLen..oldLen + count`.
 		unsafe {
 			let p = dst.AsPtr()
 			var i: I64 = 0

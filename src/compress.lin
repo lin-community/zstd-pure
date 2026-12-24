@@ -73,6 +73,9 @@ fun MatchLenAt(data: List[U8], a: I64, b: I64, limit: I64) -> I64 {
 		let use32 = HasSimd32()
 		var len: I64 = 0
 		fixed (data) {
+			// SAFETY: `data` is pinned by `fixed`; guard checks `0 <= a`, `0 <= b`,
+			// `a + maxLen <= data.Len()`, and `b + maxLen == limit <= data.Len()`,
+			// so all SIMD loads and scalar tail accesses remain in bounds.
 			unsafe {
 				let p = data.AsPtr()
 				if use32 {
@@ -120,6 +123,8 @@ fun IsAllSameByte(data: List[U8], start: I64, end: I64) -> Bool {
 		let use32 = HasSimd32()
 		var i = start
 		fixed (data) {
+			// SAFETY: `data` is pinned by `fixed`; guard checks `0 <= start < end <= data.Len()`,
+			// and loop conditions keep `i + width <= end` for all SIMD loads and tail reads.
 			unsafe {
 				let p = data.AsPtr()
 				if use32 {
@@ -159,7 +164,7 @@ struct EncodedSeq {
 	ofExBits: I64
 }
 
-fun EncodeSequencesSection(out: List[U8], seqLl: List[I64], seqMl: List[I64], seqOfVal: List[I64], llBase: Slice[I64], llExtra: Slice[I64], mlBase: Slice[I64], mlExtra: Slice[I64], predLlEnc: FseEncTable, predOfEnc: FseEncTable, predMlEnc: FseEncTable) {
+fun EncodeSequencesSectionInto(out: List[U8], seqLl: List[I64], seqMl: List[I64], seqOfVal: List[I64], llBase: Slice[I64], llExtra: Slice[I64], mlBase: Slice[I64], mlExtra: Slice[I64], predLlEnc: FseEncTable, predOfEnc: FseEncTable, predMlEnc: FseEncTable, seqs: List[EncodedSeq], streamBuf: List[U8]) {
 	let numSeq = seqLl.Len()
 	if numSeq == 0 {
 		out.Push(0 as U8)
@@ -180,7 +185,7 @@ fun EncodeSequencesSection(out: List[U8], seqLl: List[I64], seqMl: List[I64], se
 	}
 
 	// Precompute codes and extra bits into a single compact sequence array (9 parallel lists -> 1 list)
-	let seqs = List[EncodedSeq].WithCapacity(numSeq)
+	seqs.Clear()
 	var llIsRle = true
 	var ofIsRle = true
 	var mlIsRle = true
@@ -237,18 +242,14 @@ fun EncodeSequencesSection(out: List[U8], seqLl: List[I64], seqMl: List[I64], se
 		out.Push(mlFirst as U8)
 	}
 
-	let llEnc = if llIsRle { BuildRleFseEncTable(llFirst) } else { predLlEnc }
-	let ofEnc = if ofIsRle { BuildRleFseEncTable(ofFirst) } else { predOfEnc }
-	let mlEnc = if mlIsRle { BuildRleFseEncTable(mlFirst) } else { predMlEnc }
-
 	// Encode backward bitstream (exact inverse of DecodeCompressedBlock)
-	var bw = BackwardBitWriter.NewWithCapacity(numSeq * 4 + 16)
+	var bw = BackwardBitWriter.NewReusing(streamBuf)
 
 	let last = numSeq - 1
 	let lastSeq = seqs[last]
-	var llState = if llEnc.isRle { 0 } else { llEnc.firstState[lastSeq.llCode] }
-	var mlState = if mlEnc.isRle { 0 } else { mlEnc.firstState[lastSeq.mlCode] }
-	var ofState = if ofEnc.isRle { 0 } else { ofEnc.firstState[lastSeq.ofCode] }
+	var llState = if llIsRle { 0 } else { predLlEnc.firstState[lastSeq.llCode] }
+	var mlState = if mlIsRle { 0 } else { predMlEnc.firstState[lastSeq.mlCode] }
+	var ofState = if ofIsRle { 0 } else { predOfEnc.firstState[lastSeq.ofCode] }
 
 	// Last sequence extra bits in reverse of decode order (decode: OF, ML, LL -> encode: LL, ML, OF)
 	bw.WriteBits(lastSeq.llExVal, lastSeq.llExBits)
@@ -259,20 +260,20 @@ fun EncodeSequencesSection(out: List[U8], seqLl: List[I64], seqMl: List[I64], se
 	for idx >= 0 {
 		let cur = seqs[idx]
 		// State updates (decode order: LL, ML, OF -> encode order: OF, ML, LL)
-		if !ofEnc.isRle {
-			let ofPos = cur.ofCode * ofEnc.tableSize + ofState
-			bw.WriteBits(ofEnc.emitBits[ofPos], ofEnc.emitNbBits[ofPos])
-			ofState = ofEnc.prevState[ofPos]
+		if !ofIsRle {
+			let ofPos = cur.ofCode * predOfEnc.tableSize + ofState
+			bw.WriteBits(predOfEnc.emitBits[ofPos], predOfEnc.emitNbBits[ofPos])
+			ofState = predOfEnc.prevState[ofPos]
 		}
-		if !mlEnc.isRle {
-			let mlPos = cur.mlCode * mlEnc.tableSize + mlState
-			bw.WriteBits(mlEnc.emitBits[mlPos], mlEnc.emitNbBits[mlPos])
-			mlState = mlEnc.prevState[mlPos]
+		if !mlIsRle {
+			let mlPos = cur.mlCode * predMlEnc.tableSize + mlState
+			bw.WriteBits(predMlEnc.emitBits[mlPos], predMlEnc.emitNbBits[mlPos])
+			mlState = predMlEnc.prevState[mlPos]
 		}
-		if !llEnc.isRle {
-			let llPos = cur.llCode * llEnc.tableSize + llState
-			bw.WriteBits(llEnc.emitBits[llPos], llEnc.emitNbBits[llPos])
-			llState = llEnc.prevState[llPos]
+		if !llIsRle {
+			let llPos = cur.llCode * predLlEnc.tableSize + llState
+			bw.WriteBits(predLlEnc.emitBits[llPos], predLlEnc.emitNbBits[llPos])
+			llState = predLlEnc.prevState[llPos]
 		}
 
 		// Sequence extra bits (decode order: OF, ML, LL -> encode order: LL, ML, OF)
@@ -284,18 +285,29 @@ fun EncodeSequencesSection(out: List[U8], seqLl: List[I64], seqMl: List[I64], se
 	}
 
 	// Flush initial FSE states in reverse of decode order (decode: LL, OF, ML -> encode: ML, OF, LL)
-	if !mlEnc.isRle {
-		bw.WriteBits(mlState, mlEnc.accuracyLog)
+	if !mlIsRle {
+		bw.WriteBits(mlState, predMlEnc.accuracyLog)
 	}
-	if !ofEnc.isRle {
-		bw.WriteBits(ofState, ofEnc.accuracyLog)
+	if !ofIsRle {
+		bw.WriteBits(ofState, predOfEnc.accuracyLog)
 	}
-	if !llEnc.isRle {
-		bw.WriteBits(llState, llEnc.accuracyLog)
+	if !llIsRle {
+		bw.WriteBits(llState, predLlEnc.accuracyLog)
 	}
 
 	let streamBytes = bw.Finish()
 	AppendSlice(out, streamBytes, 0, streamBytes.Len())
+}
+
+fun EncodeSequencesSection(out: List[U8], seqLl: List[I64], seqMl: List[I64], seqOfVal: List[I64], llBase: Slice[I64], llExtra: Slice[I64], mlBase: Slice[I64], mlExtra: Slice[I64], predLlEnc: FseEncTable, predOfEnc: FseEncTable, predMlEnc: FseEncTable) {
+	let numSeq = seqLl.Len()
+	if numSeq == 0 {
+		out.Push(0 as U8)
+		return
+	}
+	let seqs = List[EncodedSeq].WithCapacity(numSeq)
+	let streamBuf = List[U8].WithCapacity(numSeq * 4 + 16)
+	EncodeSequencesSectionInto(out, seqLl, seqMl, seqOfVal, llBase, llExtra, mlBase, mlExtra, predLlEnc, predOfEnc, predMlEnc, seqs, streamBuf)
 }
 
 struct RepOffsets {

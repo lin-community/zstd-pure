@@ -1,0 +1,261 @@
+struct HuffScratch {
+	bitLens: List[I64]
+	activeSyms: List[I64]
+	nodeWeight: List[I64]
+	nodeLeft: List[I64]
+	nodeRight: List[I64]
+	nodeSym: List[I64]
+	heap: List[I64]
+	stackNode: List[I64]
+	stackDepth: List[I64]
+	weights: List[I64]
+	rankCount: List[I64]
+	rankCode: List[I64]
+	codes: List[I64]
+	payload: List[U8]
+	stream0: List[U8]
+	stream1: List[U8]
+	stream2: List[U8]
+	stream3: List[U8]
+}
+
+def HuffScratch {
+	fun New() -> HuffScratch {
+		HuffScratch{
+			bitLens: List[I64].WithCapacity(129)
+			activeSyms: List[I64].WithCapacity(129)
+			nodeWeight: List[I64].WithCapacity(258)
+			nodeLeft: List[I64].WithCapacity(258)
+			nodeRight: List[I64].WithCapacity(258)
+			nodeSym: List[I64].WithCapacity(258)
+			heap: List[I64].WithCapacity(258)
+			stackNode: List[I64].WithCapacity(258)
+			stackDepth: List[I64].WithCapacity(258)
+			weights: List[I64].WithCapacity(129)
+			rankCount: List[I64].WithCapacity(MAX_HUFFMAN_BITS + 2)
+			rankCode: List[I64].WithCapacity(MAX_HUFFMAN_BITS + 2)
+			codes: List[I64].WithCapacity(129)
+			payload: List[U8].WithCapacity(4096)
+			stream0: List[U8].WithCapacity(1024)
+			stream1: List[U8].WithCapacity(1024)
+			stream2: List[U8].WithCapacity(1024)
+			stream3: List[U8].WithCapacity(1024)
+		}
+	}
+}
+
+/// Computes byte frequencies and returns `(distinct, maxSym)` for `literals`.
+fun CountLiteralFreqs(literals: List[U8], var freqs: Array[I64, 256]) -> struct(I64, I64) {
+	let n = literals.Len()
+	var maxSym: I64 = 0
+	var distinct: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		let b = literals[i] as I64
+		if freqs[b] == 0 {
+			distinct += 1
+		}
+		freqs.Set(b, freqs[b] + 1)
+		if b > maxSym {
+			maxSym = b
+		}
+		i += 1
+	}
+	.(distinct, maxSym)
+}
+
+fun EncodeHuffmanWithFreqs(literals: List[U8], freqs: Array[I64, 256], maxSym: I64, s: HuffScratch) -> struct(Bool, List[U8], Bool) {
+	let n = literals.Len()
+	let bitLens = BuildLimitedBitLengthsInto(freqs, maxSym, MAX_HUFFMAN_BITS, s)
+
+	// Verify exact Kraft sum and compute maxBits
+	var actualMaxBits: I64 = 0
+	var i: I64 = 0
+	for i <= maxSym {
+		if bitLens[i] > actualMaxBits {
+			actualMaxBits = bitLens[i]
+		}
+		i += 1
+	}
+	if actualMaxBits <= 0 || actualMaxBits > MAX_HUFFMAN_BITS {
+		return .(false, [], false)
+	}
+
+	let targetKraft = 1 << actualMaxBits
+	var kraftSum: I64 = 0
+	i = 0
+	for i <= maxSym {
+		if bitLens[i] > 0 {
+			kraftSum += 1 << actualMaxBits - bitLens[i]
+		}
+		i += 1
+	}
+	if kraftSum != targetKraft { return .(false, [], false) }
+
+	// Compute weights (0..maxSym) and canonical prefix codes matching BuildHuffmanDecTable
+	let weights = s.weights
+	let rankCount = s.rankCount
+	let rankCode = s.rankCode
+	weights.Clear()
+	rankCount.Clear()
+	rankCode.Clear()
+	var w: I64 = 0
+	for w <= actualMaxBits + 1 {
+		rankCount.Push(0)
+		rankCode.Push(0)
+		w += 1
+	}
+
+	i = 0
+	for i <= maxSym {
+		let bl = bitLens[i]
+		if bl > 0 {
+			let wt = actualMaxBits + 1 - bl
+			weights.Push(wt)
+			rankCount[wt] = rankCount[wt] + 1
+		} else {
+			weights.Push(0)
+		}
+		i += 1
+	}
+
+	// Compute starting code value for each weight w (right-aligned to nbBits = actualMaxBits + 1 - w)
+	var baseIdx: I64 = 0
+	w = 1
+	for w <= actualMaxBits {
+		let shift = w - 1
+		rankCode[w] = baseIdx >> shift
+		baseIdx += rankCount[w] << shift
+		w += 1
+	}
+
+	let codes = s.codes
+	codes.Clear()
+	i = 0
+	for i <= maxSym {
+		let wt = weights[i]
+		if wt > 0 {
+			codes.Push(rankCode[wt])
+			rankCode[wt] = rankCode[wt] + 1
+		} else {
+			codes.Push(0)
+		}
+		i += 1
+	}
+
+	// Build direct weight header: headerByte = 127 + numExplicitWeights, where numExplicitWeights = maxSym
+	let payload = s.payload
+	payload.Clear()
+	let numExplicit = maxSym
+	payload.Push((127 + numExplicit) as U8)
+	i = 0
+	for i < numExplicit {
+		let hi = weights[i]
+		let lo = if i + 1 < numExplicit { weights[i + 1] } else { 0 }
+		payload.Push(((hi & 0x0F) << 4 | lo & 0x0F) as U8)
+		i += 2
+	}
+
+	// Encode streams: single stream if n < 1024, 4 streams if n >= 1024
+	if n < 1024 {
+		var bw = BackwardBitWriter.NewReusing(s.stream0)
+		var p = n - 1
+		for p >= 0 {
+			let b = literals[p] as I64
+			bw.WriteBits(codes[b], bitLens[b])
+			p -= 1
+		}
+		let stream = bw.Finish()
+		AppendSlice(payload, stream, 0, stream.Len())
+		if payload.Len() + 4 >= n { return .(false, [], false) }
+		return .(true, payload, false)
+	}
+
+	// 4-stream encoding reusing s.stream0..s.stream3
+	let segSize = (n + 3) / 4
+	var sIdx: I64 = 0
+	for sIdx < 4 {
+		let sStart = sIdx * segSize
+		let sEnd = if sIdx == 3 { n } else { (sIdx + 1) * segSize }
+		let buf = if sIdx == 0 {
+			s.stream0
+		} else if sIdx == 1 {
+			s.stream1
+		} else if sIdx == 2 {
+			s.stream2
+		} else {
+			s.stream3
+		}
+		var bw = BackwardBitWriter.NewReusing(buf)
+		var p = sEnd - 1
+		for p >= sStart {
+			let b = literals[p] as I64
+			bw.WriteBits(codes[b], bitLens[b])
+			p -= 1
+		}
+		let st = bw.Finish()
+		if sIdx < 3 && st.Len() > 65535 { return .(false, [], false) }
+		sIdx += 1
+	}
+
+	PushLeU16(payload, s.stream0.Len())
+	PushLeU16(payload, s.stream1.Len())
+	PushLeU16(payload, s.stream2.Len())
+	AppendSlice(payload, s.stream0, 0, s.stream0.Len())
+	AppendSlice(payload, s.stream1, 0, s.stream1.Len())
+	AppendSlice(payload, s.stream2, 0, s.stream2.Len())
+	AppendSlice(payload, s.stream3, 0, s.stream3.Len())
+
+	if payload.Len() + 6 >= n { return .(false, [], false) }
+	.(true, payload, true)
+}
+
+/// Attempts to Huffman-encode `literals` using RFC 8878 direct weights (when max byte <= 128),
+/// reusing scratch buffers in `s`. The returned payload aliases `s.payload` until the next call.
+fun TryEncodeHuffmanLiteralsInto(literals: List[U8], s: HuffScratch) -> struct(Bool, List[U8], Bool) {
+	if literals.Len() < 32 { return .(false, [], false) }
+	var freqs: Array[I64, 256] = Array.Zero()
+	let stats = CountLiteralFreqs(literals, var freqs)
+	let distinct = stats.0
+	let maxSym = stats.1
+	// Direct representation supports weights for symbols 0..127 plus 1 implicit symbol (maxSym <= 128)
+	if distinct < 2 || maxSym > 128 || maxSym == 0 { return .(false, [], false) }
+	EncodeHuffmanWithFreqs(literals, freqs, maxSym, s)
+}
+
+/// Attempts to Huffman-encode `literals` using RFC 8878 direct weights (when max byte <= 128).
+/// Returns `(true, headerAndStreamsPayload, isFourStream)` if strictly smaller than raw literals,
+/// otherwise `(false, [], false)`.
+fun TryEncodeHuffmanLiterals(literals: List[U8]) -> struct(Bool, List[U8], Bool) {
+	let n = literals.Len()
+	if n < 32 { return .(false, [], false) }
+	var freqs: Array[I64, 256] = Array.Zero()
+	let stats = CountLiteralFreqs(literals, var freqs)
+	let distinct = stats.0
+	let maxSym = stats.1
+	if distinct < 2 || maxSym > 128 || maxSym == 0 { return .(false, [], false) }
+	let symCap = maxSym + 1
+	let treeCap = distinct * 2
+	let stream0 = List[U8].WithCapacity(if n < 1024 { n + 16 } else { (n + 3) / 4 + 16 })
+	let s = HuffScratch{
+		bitLens: List[I64].WithCapacity(symCap)
+		activeSyms: List[I64].WithCapacity(distinct)
+		nodeWeight: List[I64].WithCapacity(treeCap)
+		nodeLeft: List[I64].WithCapacity(treeCap)
+		nodeRight: List[I64].WithCapacity(treeCap)
+		nodeSym: List[I64].WithCapacity(treeCap)
+		heap: List[I64].WithCapacity(treeCap)
+		stackNode: List[I64].WithCapacity(treeCap)
+		stackDepth: List[I64].WithCapacity(treeCap)
+		weights: List[I64].WithCapacity(symCap)
+		rankCount: List[I64].WithCapacity(MAX_HUFFMAN_BITS + 2)
+		rankCode: List[I64].WithCapacity(MAX_HUFFMAN_BITS + 2)
+		codes: List[I64].WithCapacity(symCap)
+		payload: List[U8].WithCapacity(n)
+		stream0: stream0
+		stream1: if n < 1024 { stream0 } else { List[U8].WithCapacity((n + 3) / 4 + 16) }
+		stream2: if n < 1024 { stream0 } else { List[U8].WithCapacity((n + 3) / 4 + 16) }
+		stream3: if n < 1024 { stream0 } else { List[U8].WithCapacity((n + 3) / 4 + 16) }
+	}
+	EncodeHuffmanWithFreqs(literals, freqs, maxSym, s)
+}

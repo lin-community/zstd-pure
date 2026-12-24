@@ -172,6 +172,11 @@ def BackwardBitWriter {
 		BackwardBitWriter{ out: out; bitBuf: 0 as U64; bufBits: 0 }
 	}
 
+	fun NewReusing(buf: List[U8]) -> BackwardBitWriter {
+		buf.Clear()
+		BackwardBitWriter{ out: buf; bitBuf: 0 as U64; bufBits: 0 }
+	}
+
 	fun WriteBits(var self, val: I64, n: I64) {
 		if n <= 0 { return }
 		let mask = (1 as U64 << n as U64) - 1 as U64
@@ -395,10 +400,10 @@ fun BuildRleFseEncTable(symbol: I64) -> FseEncTable {
 		maxSymbol: symbol
 		isRle: true
 		rleSymbol: symbol
-		firstState: [0]
-		prevState: [0]
-		emitBits: [0]
-		emitNbBits: [0]
+		firstState: []
+		prevState: []
+		emitBits: []
+		emitNbBits: []
 	}
 }
 

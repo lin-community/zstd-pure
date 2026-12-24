@@ -23,8 +23,13 @@ fun CopyMatchBytes(output: List[U8], offset: I64, matchLen: I64) {
 	if offset <= 0 || offset > oldLen { return }
 	let srcBase = oldLen - offset
 	output.Reserve(matchLen)
+	// SAFETY: `output.Reserve(matchLen)` ensured capacity >= `oldLen + matchLen`, and the
+	// immediately following `fixed` block initializes every byte in `oldLen..oldLen + matchLen`.
 	unsafe output.SetLen(oldLen + matchLen)
 	fixed (output) {
+		// SAFETY: `output` is pinned by `fixed` with `0 <= srcBase < oldLen` and length/capacity
+		// >= `oldLen + matchLen`. SIMD/8-byte loops require `offset >= width` so source and
+		// destination do not overlap; the byte loop handles overlapping copies.
 		unsafe {
 			let p = output.AsPtr()
 			var copied: I64 = 0

@@ -11,6 +11,9 @@ pub struct Compressor {
 	seqLl: List[I64]
 	seqMl: List[I64]
 	seqOfVal: List[I64]
+	seqs: List[EncodedSeq]
+	seqStreamBuf: List[U8]
+	huff: HuffScratch
 	blkBuf: List[U8]
 	llBase: Slice[I64]
 	llExtra: Slice[I64]
@@ -31,6 +34,9 @@ def Compressor {
 			seqLl: List[I64].WithCapacity(4096)
 			seqMl: List[I64].WithCapacity(4096)
 			seqOfVal: List[I64].WithCapacity(4096)
+			seqs: List[EncodedSeq].WithCapacity(4096)
+			seqStreamBuf: List[U8].WithCapacity(8192)
+			huff: HuffScratch.New()
 			blkBuf: List[U8].WithCapacity(65536)
 			llBase: LlBaseTable()
 			llExtra: LlExtraBitsTable()
@@ -193,7 +199,7 @@ def Compressor {
 				WriteRawOrRleLiteralsHeader(self.blkBuf, 1, self.literals.Len())
 				self.blkBuf.Push(self.literals[0])
 			} else {
-				let huffRes = TryEncodeHuffmanLiterals(self.literals)
+				let huffRes = TryEncodeHuffmanLiteralsInto(self.literals, self.huff)
 				if huffRes.0 {
 					WriteCompressedLiteralsHeader(self.blkBuf, self.literals.Len(), huffRes.1.Len(), huffRes.2)
 					AppendSlice(self.blkBuf, huffRes.1, 0, huffRes.1.Len())
@@ -202,7 +208,7 @@ def Compressor {
 					AppendSlice(self.blkBuf, self.literals, 0, self.literals.Len())
 				}
 			}
-			EncodeSequencesSection(self.blkBuf, self.seqLl, self.seqMl, self.seqOfVal, self.llBase, self.llExtra, self.mlBase, self.mlExtra, self.predLlEnc, self.predOfEnc, self.predMlEnc)
+			EncodeSequencesSectionInto(self.blkBuf, self.seqLl, self.seqMl, self.seqOfVal, self.llBase, self.llExtra, self.mlBase, self.mlExtra, self.predLlEnc, self.predOfEnc, self.predMlEnc, self.seqs, self.seqStreamBuf)
 			if self.blkBuf.Len() < blockLen {
 				PushLeU24(out, self.blkBuf.Len() << 3 | 2 << 1 | lastBit)
 				AppendSlice(out, self.blkBuf, 0, self.blkBuf.Len())
