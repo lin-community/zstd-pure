@@ -2,9 +2,13 @@
 
 /// Scalar LZ77 match copy reference implementation.
 fun CopyMatchBytesScalar(output: List[U8], offset: I64, matchLen: I64) {
-	if matchLen <= 0 { return }
+	if matchLen <= 0 {
+		return
+	}
 	let oldLen = output.Len()
-	if offset <= 0 || offset > oldLen { return }
+	if offset <= 0 || offset > oldLen {
+		return
+	}
 	output.Reserve(matchLen)
 	var copied: I64 = 0
 	for copied < matchLen {
@@ -18,9 +22,13 @@ fun CopyMatchBytesScalar(output: List[U8], offset: I64, matchLen: I64) {
 /// Dispatches to `core.simd.U8x32` (AVX2, `offset >= 32`) / `core.simd.U8x16` (SSE4.2 / ARM64 ASIMD, `offset >= 16`),
 /// then 8-byte unrolled copies when `offset >= 8`, with a byte loop preserving overlapping copies.
 fun CopyMatchBytes(output: List[U8], offset: I64, matchLen: I64) {
-	if matchLen <= 0 { return }
+	if matchLen <= 0 {
+		return
+	}
 	let oldLen = output.Len()
-	if offset <= 0 || offset > oldLen { return }
+	if offset <= 0 || offset > oldLen {
+		return
+	}
 	let srcBase = oldLen - offset
 	output.Reserve(matchLen)
 	// SAFETY: `output.Reserve(matchLen)` ensured capacity >= `oldLen + matchLen`, and the
@@ -105,10 +113,14 @@ fun NewFrameDecoderState() -> FrameDecoderState {
 
 /// Inspects the frame header starting at byte offset `pos` in `data`.
 fun InspectFrameAt(data: List[U8], pos: I64) -> FrameInfo ! ZstdError {
-	if pos + 4 > data.Len() { return .Err(.UnexpectedEof("frame magic")) }
+	if pos + 4 > data.Len() {
+		return .Err(.UnexpectedEof("frame magic"))
+	}
 	let magic = ReadLeU32(data, pos)
-	if magic & SKIPPABLE_MAGIC_MASK == SKIPPABLE_MAGIC_BASE {
-		if pos + 8 > data.Len() { return .Err(.UnexpectedEof("skippable frame size")) }
+	if (magic & SKIPPABLE_MAGIC_MASK) == SKIPPABLE_MAGIC_BASE {
+		if pos + 8 > data.Len() {
+			return .Err(.UnexpectedEof("skippable frame size"))
+		}
 		let skipSize = ReadLeU32(data, pos + 4) as I64
 		return .Ok(FrameInfo{
 			kind: .Skippable
@@ -124,44 +136,56 @@ fun InspectFrameAt(data: List[U8], pos: I64) -> FrameInfo ! ZstdError {
 		})
 	}
 
-	if magic != ZSTD_MAGIC { return .Err(.InvalidMagic(magic)) }
+	if magic != ZSTD_MAGIC {
+		return .Err(.InvalidMagic(magic))
+	}
 
 	if pos + 5 > data.Len() {
 		return .Err(.UnexpectedEof("frame header descriptor"))
 	}
 
 	let fhd = data[pos + 4] as I64
-	let fcsFlag = fhd >> 6 & 3
-	let singleSegment = fhd >> 5 & 1 != 0
-	let reservedBit = fhd >> 3 & 1
-	if reservedBit != 0 { return .Err(.ReservedBitSet) }
-	let hasChecksum = fhd >> 2 & 1 != 0
+	let fcsFlag = (fhd >> 6) & 3
+	let singleSegment = ((fhd >> 5) & 1) != 0
+	let reservedBit = (fhd >> 3) & 1
+	if reservedBit != 0 {
+		return .Err(.ReservedBitSet)
+	}
+	let hasChecksum = ((fhd >> 2) & 1) != 0
 	let dictIdFlag = fhd & 3
 
 	var cur = pos + 5
 	var windowSize: I64 = 0
 
 	if !singleSegment {
-		if cur + 1 > data.Len() { return .Err(.UnexpectedEof("window descriptor")) }
+		if cur + 1 > data.Len() {
+			return .Err(.UnexpectedEof("window descriptor"))
+		}
 		let wd = data[cur] as I64
 		cur += 1
 		let exponent = wd >> 3
 		let mantissa = wd & 7
-		let windowBase = 1 << 10 + exponent
+		let windowBase = 1 << (10 + exponent)
 		windowSize = windowBase + (windowBase >> 3) * mantissa
 	}
 
 	var dictId: U32 = 0 as U32
 	if dictIdFlag == 1 {
-		if cur + 1 > data.Len() { return .Err(.UnexpectedEof("1-byte dictionary ID")) }
+		if cur + 1 > data.Len() {
+			return .Err(.UnexpectedEof("1-byte dictionary ID"))
+		}
 		dictId = data[cur] as U32
 		cur += 1
 	} else if dictIdFlag == 2 {
-		if cur + 2 > data.Len() { return .Err(.UnexpectedEof("2-byte dictionary ID")) }
+		if cur + 2 > data.Len() {
+			return .Err(.UnexpectedEof("2-byte dictionary ID"))
+		}
 		dictId = ReadLeU16(data, cur) as U32
 		cur += 2
 	} else if dictIdFlag == 3 {
-		if cur + 4 > data.Len() { return .Err(.UnexpectedEof("4-byte dictionary ID")) }
+		if cur + 4 > data.Len() {
+			return .Err(.UnexpectedEof("4-byte dictionary ID"))
+		}
 		dictId = ReadLeU32(data, cur)
 		cur += 4
 	}
@@ -228,7 +252,9 @@ pub fun InspectFrame(data: List[U8]) -> FrameInfo ! ZstdError {
 }
 
 fun DecodeSequenceCount(data: List[U8], pIn: I64, blockEnd: I64) -> struct(I64, I64) ! ZstdError {
-	if pIn >= blockEnd { return .Err(.UnexpectedEof("sequences count")) }
+	if pIn >= blockEnd {
+		return .Err(.UnexpectedEof("sequences count"))
+	}
 	let b0 = data[pIn] as I64
 	var p = pIn + 1
 	var numSeq: I64 = 0
@@ -237,22 +263,38 @@ fun DecodeSequenceCount(data: List[U8], pIn: I64, blockEnd: I64) -> struct(I64, 
 	} else if b0 < 128 {
 		numSeq = b0
 	} else if b0 < 255 {
-		if p >= blockEnd { return .Err(.UnexpectedEof("2-byte sequences count")) }
-		numSeq = (b0 - 128 << 8) + data[p] as I64
+		if p >= blockEnd {
+			return .Err(.UnexpectedEof("2-byte sequences count"))
+		}
+		numSeq = ((b0 - 128) << 8) + data[p] as I64
 		p += 1
 	} else {
-		if p + 2 > blockEnd { return .Err(.UnexpectedEof("3-byte sequences count")) }
-		numSeq = data[p] as I64 + (data[p + 1] as I64 << 8) + 0x7F00
+		if p + 2 > blockEnd {
+			return .Err(.UnexpectedEof("3-byte sequences count"))
+		}
+		numSeq = data[p] as I64 + ((data[p + 1] as I64) << 8) + 0x7F00
 		p += 2
 	}
 	.Ok(.(numSeq, p))
 }
 
-fun LoadSequenceTable(data: List[U8], pos: I64, blockEnd: I64, mode: I64, maxSymbol: I64, maxLog: I64, hasPrev: Bool, prev: FseDecTable, predefined: FseDecTable) -> struct(FseDecTable, I64) ! ZstdError {
+fun LoadSequenceTable(
+	data: List[U8],
+	pos: I64,
+	blockEnd: I64,
+	mode: I64,
+	maxSymbol: I64,
+	maxLog: I64,
+	hasPrev: Bool,
+	prev: FseDecTable,
+	predefined: FseDecTable,
+) -> struct(FseDecTable, I64) ! ZstdError {
 	if mode == 0 {
 		return .Ok(.(predefined, pos))
 	} else if mode == 1 {
-		if pos >= blockEnd { return .Err(.UnexpectedEof("RLE sequence table symbol")) }
+		if pos >= blockEnd {
+			return .Err(.UnexpectedEof("RLE sequence table symbol"))
+		}
 		let sym = data[pos] as I64
 		if sym > maxSymbol {
 			return .Err(.CorruptFseTable("RLE symbol ${sym} exceeds max ${maxSymbol}"))

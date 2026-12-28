@@ -7,7 +7,7 @@ const XXH_PRIME64_4: U64 = 0x85EBCA77C2B2AE63 as U64
 const XXH_PRIME64_5: U64 = 0x27D4EB2F165667C5 as U64
 
 fun XxhRotl64(x: U64, r: U64) -> U64 {
-	x << r | x >> 64 as U64 - r
+	(x << r) | (x >> (64 as U64 - r))
 }
 
 fun XxhRound64(acc: U64, input: U64) -> U64 {
@@ -71,11 +71,11 @@ pub fun Xxh64RangeWithSeed(data: List[U8], start: I64, endExclusive: I64, seed: 
 		p += 1
 	}
 
-	h64 = h64 ^ h64 >> 33 as U64
+	h64 = h64 ^ (h64 >> (33 as U64))
 	h64 = h64 * XXH_PRIME64_2
-	h64 = h64 ^ h64 >> 29 as U64
+	h64 = h64 ^ (h64 >> (29 as U64))
 	h64 = h64 * XXH_PRIME64_3
-	h64 = h64 ^ h64 >> 32 as U64
+	h64 = h64 ^ (h64 >> (32 as U64))
 	h64
 }
 
@@ -91,10 +91,10 @@ pub fun Xxh64(data: List[U8]) -> U64 {
 
 /// Computes the RFC 8878 32-bit Content Checksum (lower 32 bits of XXH64 with `seed = 0`).
 pub fun ContentChecksum(data: List[U8]) -> U32 {
-	(Xxh64(data) & 0xFFFFFFFF as U64) as U32
+	(Xxh64(data) & (0xFFFFFFFF as U64)) as U32
 }
 
 /// Computes the RFC 8878 32-bit Content Checksum over `data[start..endExclusive]`.
 pub fun ContentChecksumRange(data: List[U8], start: I64, endExclusive: I64) -> U32 {
-	(Xxh64RangeWithSeed(data, start, endExclusive, 0 as U64) & 0xFFFFFFFF as U64) as U32
+	(Xxh64RangeWithSeed(data, start, endExclusive, 0 as U64) & (0xFFFFFFFF as U64)) as U32
 }

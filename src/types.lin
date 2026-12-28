@@ -13,7 +13,7 @@ fun HasSimd32() -> Bool {
 @NoGC
 @Inline
 fun HasSimd16() -> Bool {
-	BuildTarget.ARCH == .X86_64 && cpu.Has(.Sse42) || BuildTarget.ARCH == .AArch64 && cpu.Has(.Asimd)
+	(BuildTarget.ARCH == .X86_64 && cpu.Has(.Sse42)) || (BuildTarget.ARCH == .AArch64 && cpu.Has(.Asimd))
 }
 
 /// RFC 8878 Zstandard frame magic number (`0xFD2FB528`, little-endian `28 B5 2F FD`).
@@ -109,7 +109,8 @@ def ZstdError {
 			.ReservedBlockType => "zstd: reserved block type 3 encountered"
 			.UnsupportedDictionary(id) => "zstd: dictionary ID ${id} is not supported"
 			.OutputLimitExceeded(got, limit) => "zstd: output size ${got} exceeds limit ${limit}"
-			.ChecksumMismatch(expected, actual) => "zstd: XXH64 checksum mismatch (expected 0x" + HexU32(expected) + ", got 0x" + HexU32(actual) + ")"
+			.ChecksumMismatch(expected, actual) => "zstd: XXH64 checksum mismatch (expected 0x" + HexU32(expected) + ", got 0x" +
+				HexU32(actual) + ")"
 			.ContentSizeMismatch(expected, actual) => "zstd: content size mismatch (expected ${expected}, got ${actual})"
 			.CorruptFseTable(msg) => "zstd: corrupt FSE table: " + msg
 			.CorruptHuffmanTable(msg) => "zstd: corrupt Huffman table: " + msg
@@ -139,17 +140,23 @@ pub fun StringToBytes(s: String) -> List[U8] {
 
 /// Builds a `String` from raw `bytes`.
 pub fun BytesToString(bytes: List[U8]) -> String {
-	if bytes.Len() == 0 { return "" }
+	if bytes.Len() == 0 {
+		return ""
+	}
 	String.FromBytes(bytes[0..bytes.Len()])
 }
 
 /// Scalar byte-slice equality reference implementation.
 @NoGC
 fun EqualBytesScalar(a: List[U8], b: List[U8]) -> Bool {
-	if a.Len() != b.Len() { return false }
+	if a.Len() != b.Len() {
+		return false
+	}
 	var i: I64 = 0
 	for i < a.Len() {
-		if a[i] != b[i] { return false }
+		if a[i] != b[i] {
+			return false
+		}
 		i += 1
 	}
 	true
@@ -159,8 +166,12 @@ fun EqualBytesScalar(a: List[U8], b: List[U8]) -> Bool {
 @NoGC
 pub fun EqualBytes(a: List[U8], b: List[U8]) -> Bool {
 	let n = a.Len()
-	if n != b.Len() { return false }
-	if n == 0 { return true }
+	if n != b.Len() {
+		return false
+	}
+	if n == 0 {
+		return true
+	}
 	if n >= 16 && (HasSimd32() || HasSimd16()) {
 		let use32 = HasSimd32()
 		var i: I64 = 0
@@ -175,18 +186,24 @@ pub fun EqualBytes(a: List[U8], b: List[U8]) -> Bool {
 						for i + 32 <= n {
 							let va = simd.U8x32.Load(pa + i)
 							let vb = simd.U8x32.Load(pb + i)
-							if va.EqMask(vb) != 0xFFFFFFFFu32 { return false }
+							if va.EqMask(vb) != 0xFFFFFFFFu32 {
+								return false
+							}
 							i += 32
 						}
 					}
 					for i + 16 <= n {
 						let va = simd.U8x16.Load(pa + i)
 						let vb = simd.U8x16.Load(pb + i)
-						if va.EqMask(vb) != 0xFFFFu32 { return false }
+						if va.EqMask(vb) != 0xFFFFu32 {
+							return false
+						}
 						i += 16
 					}
 					for i < n {
-						if pa[i] != pb[i] { return false }
+						if pa[i] != pb[i] {
+							return false
+						}
 						i += 1
 					}
 					return true
@@ -199,7 +216,9 @@ pub fun EqualBytes(a: List[U8], b: List[U8]) -> Bool {
 
 /// Appends `count` bytes from `src[start..start+count]` to `dst`.
 pub fun AppendSlice(dst: List[U8], src: List[U8], start: I64, count: I64) {
-	if count <= 0 { return }
+	if count <= 0 {
+		return
+	}
 	// Reserve before slicing so self-append never invalidates the source view if growth reallocates.
 	dst.Reserve(count)
 	dst.AppendSlice(src[start..start + count])
@@ -207,7 +226,9 @@ pub fun AppendSlice(dst: List[U8], src: List[U8], start: I64, count: I64) {
 
 /// Scalar byte-fill fallback used by `AppendRepeated` and differential tests.
 fun AppendRepeatedScalar(dst: List[U8], val: U8, count: I64) {
-	if count <= 0 { return }
+	if count <= 0 {
+		return
+	}
 	dst.Reserve(count)
 	var i: I64 = 0
 	for i < count {
@@ -218,7 +239,9 @@ fun AppendRepeatedScalar(dst: List[U8], val: U8, count: I64) {
 
 /// Appends `count` copies of byte `val` to `dst`.
 pub fun AppendRepeated(dst: List[U8], val: U8, count: I64) {
-	if count <= 0 { return }
+	if count <= 0 {
+		return
+	}
 	let oldLen = dst.Len()
 	dst.Reserve(count)
 	// SAFETY: `dst.Reserve(count)` ensured capacity >= `oldLen + count`, and the
@@ -268,7 +291,7 @@ fun HexU32(v: U32) -> String {
 	let sb = StringBuilder.New()
 	var shift: I64 = 28
 	for shift >= 0 {
-		let nib = (v >> shift as U32 & 0xF as U32) as I64
+		let nib = ((v >> (shift as U32)) & (0xF as U32)) as I64
 		sb.AppendByte(HexDigit(nib))
 		shift -= 4
 	}
@@ -277,12 +300,12 @@ fun HexU32(v: U32) -> String {
 
 @NoGC
 fun ReadLeU16(buf: List[U8], off: I64) -> I64 {
-	buf[off] as I64 | buf[off + 1] as I64 << 8
+	(buf[off] as I64) | ((buf[off + 1] as I64) << 8)
 }
 
 @NoGC
 fun ReadLeU24(buf: List[U8], off: I64) -> I64 {
-	buf[off] as I64 | buf[off + 1] as I64 << 8 | buf[off + 2] as I64 << 16
+	(buf[off] as I64) | ((buf[off + 1] as I64) << 8) | ((buf[off + 2] as I64) << 16)
 }
 
 @NoGC
@@ -291,37 +314,37 @@ fun ReadLeU32(buf: List[U8], off: I64) -> U32 {
 	let b1 = buf[off + 1] as U32
 	let b2 = buf[off + 2] as U32
 	let b3 = buf[off + 3] as U32
-	b0 | b1 << 8 as U32 | b2 << 16 as U32 | b3 << 24 as U32
+	b0 | (b1 << (8 as U32)) | (b2 << (16 as U32)) | (b3 << (24 as U32))
 }
 
 @NoGC
 fun ReadLeU64(buf: List[U8], off: I64) -> U64 {
 	let lo = ReadLeU32(buf, off) as U64
 	let hi = ReadLeU32(buf, off + 4) as U64
-	lo | hi << 32 as U64
+	lo | (hi << (32 as U64))
 }
 
 fun PushLeU16(out: List[U8], v: I64) {
 	out.Push((v & 0xFF) as U8)
-	out.Push((v >> 8 & 0xFF) as U8)
+	out.Push(((v >> 8) & 0xFF) as U8)
 }
 
 fun PushLeU24(out: List[U8], v: I64) {
 	out.Push((v & 0xFF) as U8)
-	out.Push((v >> 8 & 0xFF) as U8)
-	out.Push((v >> 16 & 0xFF) as U8)
+	out.Push(((v >> 8) & 0xFF) as U8)
+	out.Push(((v >> 16) & 0xFF) as U8)
 }
 
 fun PushLeU32(out: List[U8], v: U32) {
-	out.Push((v & 0xFF as U32) as U8)
-	out.Push((v >> 8 as U32 & 0xFF as U32) as U8)
-	out.Push((v >> 16 as U32 & 0xFF as U32) as U8)
-	out.Push((v >> 24 as U32 & 0xFF as U32) as U8)
+	out.Push((v & (0xFF as U32)) as U8)
+	out.Push(((v >> (8 as U32)) & (0xFF as U32)) as U8)
+	out.Push(((v >> (16 as U32)) & (0xFF as U32)) as U8)
+	out.Push(((v >> (24 as U32)) & (0xFF as U32)) as U8)
 }
 
 fun PushLeU64(out: List[U8], v: U64) {
-	PushLeU32(out, (v & 0xFFFFFFFF as U64) as U32)
-	PushLeU32(out, (v >> 32 as U64 & 0xFFFFFFFF as U64) as U32)
+	PushLeU32(out, (v & (0xFFFFFFFF as U64)) as U32)
+	PushLeU32(out, ((v >> (32 as U64)) & (0xFFFFFFFF as U64)) as U32)
 }
 
 /// Returns floor(log2(v)) for positive integer `v >= 1`.

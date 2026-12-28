@@ -117,10 +117,19 @@ def Compressor {
 			let blockLen = blockEnd - blockStart
 			let lastBit = if blockEnd == n { 1 } else { 0 }
 			if IsAllSameByte(data, blockStart, blockEnd) {
-				PushLeU24(out, blockLen << 3 | 1 << 1 | lastBit)
+				PushLeU24(out, (blockLen << 3) | (1 << 1) | lastBit)
 				out.Push(data[blockStart])
 				if level >= 1 && n >= 16 {
-					IndexRleBlockBoundaryHashes(data, blockStart, blockEnd, self.head, self.prev, hashBits, hashMask, prevMask)
+					IndexRleBlockBoundaryHashes(
+						data,
+						blockStart,
+						blockEnd,
+						self.head,
+						self.prev,
+						hashBits,
+						hashMask,
+						prevMask,
+					)
 				}
 				blockStart = blockEnd
 				continue
@@ -141,12 +150,38 @@ def Compressor {
 			var missCount: I64 = 0
 			for pos < blockEnd {
 				let curLitLen = pos - anchor
-				let m = FindBestMatch(data, pos, blockEnd, windowSize, chainDepth, self.head, self.prev, hashBits, hashMask, prevMask, curLitLen, tmpReps)
+				let m = FindBestMatch(
+					data,
+					pos,
+					blockEnd,
+					windowSize,
+					chainDepth,
+					self.head,
+					self.prev,
+					hashBits,
+					hashMask,
+					prevMask,
+					curLitLen,
+					tmpReps,
+				)
 				let bestLen = m.0
 				let bestOff = m.1
 				if useLazy && bestLen >= 3 && bestLen < 64 && pos + 1 < blockEnd {
 					InsertHash(data, pos, self.head, self.prev, hashBits, hashMask, prevMask)
-					let mNext = FindBestMatch(data, pos + 1, blockEnd, windowSize, chainDepth / 2, self.head, self.prev, hashBits, hashMask, prevMask, curLitLen + 1, tmpReps)
+					let mNext = FindBestMatch(
+						data,
+						pos + 1,
+						blockEnd,
+						windowSize,
+						chainDepth / 2,
+						self.head,
+						self.prev,
+						hashBits,
+						hashMask,
+						prevMask,
+						curLitLen + 1,
+						tmpReps,
+					)
 					if mNext.0 >= bestLen + 2 {
 						pos += 1
 						continue
@@ -192,9 +227,23 @@ def Compressor {
 					AppendSlice(self.blkBuf, self.literals, 0, self.literals.Len())
 				}
 			}
-			EncodeSequencesSectionInto(self.blkBuf, self.seqLl, self.seqMl, self.seqOfVal, self.llBase, self.llExtra, self.mlBase, self.mlExtra, self.predLlEnc, self.predOfEnc, self.predMlEnc, self.seqs, self.seqStreamBuf)
+			EncodeSequencesSectionInto(
+				self.blkBuf,
+				self.seqLl,
+				self.seqMl,
+				self.seqOfVal,
+				self.llBase,
+				self.llExtra,
+				self.mlBase,
+				self.mlExtra,
+				self.predLlEnc,
+				self.predOfEnc,
+				self.predMlEnc,
+				self.seqs,
+				self.seqStreamBuf,
+			)
 			if self.blkBuf.Len() < blockLen {
-				PushLeU24(out, self.blkBuf.Len() << 3 | 2 << 1 | lastBit)
+				PushLeU24(out, (self.blkBuf.Len() << 3) | (2 << 1) | lastBit)
 				AppendSlice(out, self.blkBuf, 0, self.blkBuf.Len())
 				reps = tmpReps
 			} else {
@@ -209,7 +258,11 @@ def Compressor {
 
 	/// Compresses `data` into a freshly allocated output buffer while reusing internal tables.
 	pub fun Compress(var self, data: List[U8], opts: CompressOptions) -> List[U8] {
-		let out = List[U8].WithCapacity(if data.Len() < 65536 { data.Len() + 32 } else { 65536 })
+		let out = List[U8].WithCapacity(if data.Len() < 65536 {
+			data.Len() + 32
+		} else {
+			65536
+		})
 		self.CompressInto(data, opts, out)
 		out
 	}

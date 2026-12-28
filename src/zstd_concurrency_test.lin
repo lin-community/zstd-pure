@@ -50,11 +50,7 @@ fun TestConcurrentCompressDecompressStaticTables(t: ^testing.Test) {
 					}
 				}
 			}
-			if ok {
-				1
-			} else {
-				0
-			}
+			if ok { 1 } else { 0 }
 		})
 		i += 1
 	}

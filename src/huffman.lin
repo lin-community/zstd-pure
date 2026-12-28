@@ -11,7 +11,9 @@ struct HuffmanDecTable {
 /// Decodes a Huffman table description from `data[start..end]`.
 /// Returns `(HuffmanDecTable, bytesConsumed)`.
 fun DecodeHuffmanTable(data: List[U8], start: I64, end: I64) -> struct(HuffmanDecTable, I64) ! ZstdError {
-	if start >= end { return .Err(.UnexpectedEof("Huffman header byte")) }
+	if start >= end {
+		return .Err(.UnexpectedEof("Huffman header byte"))
+	}
 	let headerByte = data[start] as I64
 	var bytesConsumed: I64 = 0
 	var weights = List[I64].WithCapacity(0)
@@ -26,7 +28,11 @@ fun DecodeHuffmanTable(data: List[U8], start: I64, end: I64) -> struct(HuffmanDe
 		var i: I64 = 0
 		for i < numWeights {
 			let b = data[start + 1 + i / 2] as I64
-			let w = if i % 2 == 0 { b >> 4 & 0x0F } else { b & 0x0F }
+			let w = if i % 2 == 0 {
+				(b >> 4) & 0x0F
+			} else {
+				b & 0x0F
+			}
 			if w > MAX_HUFFMAN_BITS {
 				return .Err(.CorruptHuffmanTable("direct weight ${w} exceeds ${MAX_HUFFMAN_BITS}"))
 			}
@@ -115,12 +121,14 @@ fun BuildHuffmanDecTable(weights: List[I64]) -> HuffmanDecTable ! ZstdError {
 	for i < weights.Len() {
 		let w = weights[i]
 		if w > 0 {
-			weightSum += 1 << w - 1
+			weightSum += 1 << (w - 1)
 		}
 		i += 1
 	}
 
-	if weightSum == 0 { return .Err(.CorruptHuffmanTable("weight sum is zero")) }
+	if weightSum == 0 {
+		return .Err(.CorruptHuffmanTable("weight sum is zero"))
+	}
 
 	let maxBits = HighBit(weightSum) + 1
 	if maxBits > MAX_HUFFMAN_BITS {
@@ -129,7 +137,7 @@ fun BuildHuffmanDecTable(weights: List[I64]) -> HuffmanDecTable ! ZstdError {
 
 	let totalWeight = 1 << maxBits
 	let leftOver = totalWeight - weightSum
-	if leftOver <= 0 || leftOver & leftOver - 1 != 0 {
+	if leftOver <= 0 || (leftOver & leftOver - 1) != 0 {
 		return .Err(.CorruptHuffmanTable("last Huffman weight is not a power of 2"))
 	}
 	let lastWeight = HighBit(leftOver) + 1
@@ -148,7 +156,9 @@ fun BuildHuffmanDecTable(weights: List[I64]) -> HuffmanDecTable ! ZstdError {
 	for i < weights.Len() {
 		let wt = weights[i]
 		if wt > 0 {
-			if wt > maxBits { return .Err(.CorruptHuffmanTable("weight exceeds maxBits")) }
+			if wt > maxBits {
+				return .Err(.CorruptHuffmanTable("weight exceeds maxBits"))
+			}
 			rankCount[wt] = rankCount[wt] + 1
 		}
 		i += 1
@@ -157,7 +167,7 @@ fun BuildHuffmanDecTable(weights: List[I64]) -> HuffmanDecTable ! ZstdError {
 	rankIdx[1] = 0
 	w = 1
 	for w <= maxBits {
-		rankIdx[w + 1] = rankIdx[w] + (rankCount[w] << w - 1)
+		rankIdx[w + 1] = rankIdx[w] + (rankCount[w] << (w - 1))
 		w += 1
 	}
 
@@ -179,7 +189,7 @@ fun BuildHuffmanDecTable(weights: List[I64]) -> HuffmanDecTable ! ZstdError {
 		let wt = weights[sym]
 		if wt > 0 {
 			let nb = maxBits + 1 - wt
-			let span = 1 << wt - 1
+			let span = 1 << (wt - 1)
 			let base = rankIdx[wt]
 			rankIdx[wt] = base + span
 			var k: I64 = 0
@@ -196,7 +206,14 @@ fun BuildHuffmanDecTable(weights: List[I64]) -> HuffmanDecTable ! ZstdError {
 }
 
 /// Decodes a single Huffman backward bitstream into `out`, expecting exactly `expectedLen` bytes.
-fun DecodeHuffmanStream(table: HuffmanDecTable, data: List[U8], start: I64, end: I64, expectedLen: I64, out: List[U8]) -> Bool ! ZstdError {
+fun DecodeHuffmanStream(
+	table: HuffmanDecTable,
+	data: List[U8],
+	start: I64,
+	end: I64,
+	expectedLen: I64,
+	out: List[U8],
+) -> Bool ! ZstdError {
 	var br = try BackwardBitReader.New(data, start, end)
 	let maxBits = table.maxBits
 	var produced: I64 = 0
@@ -223,7 +240,14 @@ fun DecodeHuffmanStream(table: HuffmanDecTable, data: List[U8], start: I64, end:
 }
 
 /// Decodes a 4-stream Huffman literals payload (including the 6-byte jump table) into `out`.
-fun DecodeHuffman4Streams(table: HuffmanDecTable, data: List[U8], start: I64, end: I64, regenSize: I64, out: List[U8]) -> Bool ! ZstdError {
+fun DecodeHuffman4Streams(
+	table: HuffmanDecTable,
+	data: List[U8],
+	start: I64,
+	end: I64,
+	regenSize: I64,
+	out: List[U8],
+) -> Bool ! ZstdError {
 	if start + 6 > end {
 		return .Err(.UnexpectedEof("4-stream Huffman jump table"))
 	}
@@ -262,7 +286,9 @@ fun HuffmanHeapPush(heap: List[I64], weights: List[I64], node: I64) {
 	var idx = heap.Len() - 1
 	for idx > 0 {
 		let parent = (idx - 1) / 2
-		if weights[heap[parent]] <= weights[heap[idx]] { break }
+		if weights[heap[parent]] <= weights[heap[idx]] {
+			break
+		}
 		let tmp = heap[parent]
 		heap.Set(parent, heap[idx])
 		heap.Set(idx, tmp)
@@ -282,13 +308,17 @@ fun HuffmanHeapPop(heap: List[I64], weights: List[I64]) -> I64 {
 		var idx: I64 = 0
 		for true {
 			let l = idx * 2 + 1
-			if l >= heap.Len() { break }
+			if l >= heap.Len() {
+				break
+			}
 			let r = l + 1
 			var smallest = l
 			if r < heap.Len() && weights[heap[r]] < weights[heap[l]] {
 				smallest = r
 			}
-			if weights[heap[idx]] <= weights[heap[smallest]] { break }
+			if weights[heap[idx]] <= weights[heap[smallest]] {
+				break
+			}
 			let tmp = heap[idx]
 			heap.Set(idx, heap[smallest])
 			heap.Set(smallest, tmp)
@@ -396,7 +426,7 @@ fun BuildLimitedBitLengthsInto(freqs: Array[I64, 256], maxSym: I64, maxBits: I64
 		var kraft: I64 = 0
 		i = 0
 		for i < numActive {
-			kraft += 1 << maxBits - bitLens[activeSyms[i]]
+			kraft += 1 << (maxBits - bitLens[activeSyms[i]])
 			i += 1
 		}
 
@@ -409,16 +439,18 @@ fun BuildLimitedBitLengthsInto(freqs: Array[I64, 256], maxSym: I64, maxBits: I64
 				let sym = activeSyms[i]
 				let l = bitLens[sym]
 				if l < maxBits {
-					if bestIdx < 0 || l < bestLen || l == bestLen && freqs[sym] < freqs[activeSyms[bestIdx]] {
+					if bestIdx < 0 || l < bestLen || (l == bestLen && freqs[sym] < freqs[activeSyms[bestIdx]]) {
 						bestIdx = i
 						bestLen = l
 					}
 				}
 				i += 1
 			}
-			if bestIdx < 0 { break }
+			if bestIdx < 0 {
+				break
+			}
 			let sym = activeSyms[bestIdx]
-			kraft -= 1 << maxBits - bitLens[sym] - 1
+			kraft -= 1 << (maxBits - bitLens[sym] - 1)
 			bitLens[sym] = bitLens[sym] + 1
 		}
 
@@ -431,7 +463,7 @@ fun BuildLimitedBitLengthsInto(freqs: Array[I64, 256], maxSym: I64, maxBits: I64
 				let sym = activeSyms[i]
 				let l = bitLens[sym]
 				if l > 1 {
-					let gain = 1 << maxBits - l
+					let gain = 1 << (maxBits - l)
 					if gain <= gap {
 						if bestIdx < 0 || freqs[sym] > freqs[activeSyms[bestIdx]] {
 							bestIdx = i
@@ -440,9 +472,11 @@ fun BuildLimitedBitLengthsInto(freqs: Array[I64, 256], maxSym: I64, maxBits: I64
 				}
 				i += 1
 			}
-			if bestIdx < 0 { break }
+			if bestIdx < 0 {
+				break
+			}
 			let sym = activeSyms[bestIdx]
-			kraft += 1 << maxBits - bitLens[sym]
+			kraft += 1 << (maxBits - bitLens[sym])
 			bitLens[sym] = bitLens[sym] - 1
 		}
 	}

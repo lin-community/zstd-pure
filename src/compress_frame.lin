@@ -1,7 +1,20 @@
-fun IndexRleBlockBoundaryHashes(data: List[U8], blockStart: I64, blockEnd: I64, head: List[I64], prev: List[I64], hashBits: I64, hashMask: I64, prevMask: I64) {
+fun IndexRleBlockBoundaryHashes(
+	data: List[U8],
+	blockStart: I64,
+	blockEnd: I64,
+	head: List[I64],
+	prev: List[I64],
+	hashBits: I64,
+	hashMask: I64,
+	prevMask: I64,
+) {
 	// Index boundary positions so subsequent blocks can still match into this RLE block
 	var p = blockStart
-	let indexEnd = if blockStart + 64 < blockEnd { blockStart + 64 } else { blockEnd }
+	let indexEnd = if blockStart + 64 < blockEnd {
+		blockStart + 64
+	} else {
+		blockEnd
+	}
 	for p < indexEnd {
 		InsertHash(data, p, head, prev, hashBits, hashMask, prevMask)
 		p += 1
@@ -16,7 +29,7 @@ fun IndexRleBlockBoundaryHashes(data: List[U8], blockStart: I64, blockEnd: I64, 
 }
 
 fun AppendRawBlock(out: List[U8], data: List[U8], blockStart: I64, blockEnd: I64, lastBit: I64) {
-	PushLeU24(out, blockEnd - blockStart << 3 | lastBit)
+	PushLeU24(out, ((blockEnd - blockStart) << 3) | lastBit)
 	AppendSlice(out, data, blockStart, blockEnd - blockStart)
 }
 
@@ -28,7 +41,20 @@ struct LzBlockResult {
 	reps: RepOffsets
 }
 
-fun BuildLzBlock(data: List[U8], blockStart: I64, blockEnd: I64, windowSize: I64, chainDepth: I64, useLazy: Bool, head: List[I64], prev: List[I64], hashBits: I64, hashMask: I64, prevMask: I64, reps: RepOffsets) -> LzBlockResult {
+fun BuildLzBlock(
+	data: List[U8],
+	blockStart: I64,
+	blockEnd: I64,
+	windowSize: I64,
+	chainDepth: I64,
+	useLazy: Bool,
+	head: List[I64],
+	prev: List[I64],
+	hashBits: I64,
+	hashMask: I64,
+	prevMask: I64,
+	reps: RepOffsets,
+) -> LzBlockResult {
 	let blockLen = blockEnd - blockStart
 	let literals = List[U8].WithCapacity(blockLen)
 	let seqCap = if blockLen < 256 { 16 } else { blockLen / 16 }
@@ -43,14 +69,40 @@ fun BuildLzBlock(data: List[U8], blockStart: I64, blockEnd: I64, windowSize: I64
 	var missCount: I64 = 0
 	for pos < blockEnd {
 		let curLitLen = pos - anchor
-		let m = FindBestMatch(data, pos, blockEnd, windowSize, chainDepth, head, prev, hashBits, hashMask, prevMask, curLitLen, tmpReps)
-		var bestLen = m.0
-		var bestOff = m.1
+		let m = FindBestMatch(
+			data,
+			pos,
+			blockEnd,
+			windowSize,
+			chainDepth,
+			head,
+			prev,
+			hashBits,
+			hashMask,
+			prevMask,
+			curLitLen,
+			tmpReps,
+		)
+		let bestLen = m.0
+		let bestOff = m.1
 
 		// Optional lazy match check at pos + 1
 		if useLazy && bestLen >= 3 && bestLen < 64 && pos + 1 < blockEnd {
 			InsertHash(data, pos, head, prev, hashBits, hashMask, prevMask)
-			let mNext = FindBestMatch(data, pos + 1, blockEnd, windowSize, chainDepth / 2, head, prev, hashBits, hashMask, prevMask, curLitLen + 1, tmpReps)
+			let mNext = FindBestMatch(
+				data,
+				pos + 1,
+				blockEnd,
+				windowSize,
+				chainDepth / 2,
+				head,
+				prev,
+				hashBits,
+				hashMask,
+				prevMask,
+				curLitLen + 1,
+				tmpReps,
+			)
 			if mNext.0 >= bestLen + 2 {
 				pos += 1
 				continue
@@ -98,7 +150,19 @@ fun BuildLzBlock(data: List[U8], blockStart: I64, blockEnd: I64, windowSize: I64
 	}
 }
 
-fun EncodeLiteralsAndSequences(literals: List[U8], seqLl: List[I64], seqMl: List[I64], seqOfVal: List[I64], llBase: Slice[I64], llExtra: Slice[I64], mlBase: Slice[I64], mlExtra: Slice[I64], predLlEnc: FseEncTable, predOfEnc: FseEncTable, predMlEnc: FseEncTable) -> List[U8] {
+fun EncodeLiteralsAndSequences(
+	literals: List[U8],
+	seqLl: List[I64],
+	seqMl: List[I64],
+	seqOfVal: List[I64],
+	llBase: Slice[I64],
+	llExtra: Slice[I64],
+	mlBase: Slice[I64],
+	mlExtra: Slice[I64],
+	predLlEnc: FseEncTable,
+	predOfEnc: FseEncTable,
+	predMlEnc: FseEncTable,
+) -> List[U8] {
 	let blkBuf = List[U8].WithCapacity(literals.Len() + seqLl.Len() * 4 + 16)
 	// Encode Literals Section (RLE > Huffman > Raw)
 	if literals.Len() >= 4 && IsAllSameByte(literals, 0, literals.Len()) {
@@ -116,7 +180,19 @@ fun EncodeLiteralsAndSequences(literals: List[U8], seqLl: List[I64], seqMl: List
 	}
 
 	// Encode Sequences Section
-	EncodeSequencesSection(blkBuf, seqLl, seqMl, seqOfVal, llBase, llExtra, mlBase, mlExtra, predLlEnc, predOfEnc, predMlEnc)
+	EncodeSequencesSection(
+		blkBuf,
+		seqLl,
+		seqMl,
+		seqOfVal,
+		llBase,
+		llExtra,
+		mlBase,
+		mlExtra,
+		predLlEnc,
+		predOfEnc,
+		predMlEnc,
+	)
 	blkBuf
 }
 
@@ -166,9 +242,21 @@ pub fun CompressWithOptions(data: List[U8], opts: CompressOptions) -> List[U8] {
 	let mlBase = MlBaseTable()
 	let mlExtra = MlExtraBitsTable()
 
-	let predLlEnc = if level >= 1 { PredefinedLlEncTable() } else { BuildRleFseEncTable(0) }
-	let predOfEnc = if level >= 1 { PredefinedOfEncTable() } else { BuildRleFseEncTable(0) }
-	let predMlEnc = if level >= 1 { PredefinedMlEncTable() } else { BuildRleFseEncTable(0) }
+	let predLlEnc = if level >= 1 {
+		PredefinedLlEncTable()
+	} else {
+		BuildRleFseEncTable(0)
+	}
+	let predOfEnc = if level >= 1 {
+		PredefinedOfEncTable()
+	} else {
+		BuildRleFseEncTable(0)
+	}
+	let predMlEnc = if level >= 1 {
+		PredefinedMlEncTable()
+	} else {
+		BuildRleFseEncTable(0)
+	}
 
 	let tables = NewCompHashTables(level, n, windowSize)
 	let head = tables.head
@@ -191,7 +279,7 @@ pub fun CompressWithOptions(data: List[U8], opts: CompressOptions) -> List[U8] {
 
 		// 1. Check RLE_Block (constant bytes)
 		if IsAllSameByte(data, blockStart, blockEnd) {
-			PushLeU24(out, blockLen << 3 | 1 << 1 | lastBit)
+			PushLeU24(out, (blockLen << 3) | (1 << 1) | lastBit)
 			out.Push(data[blockStart])
 			if level >= 1 && n >= 16 {
 				IndexRleBlockBoundaryHashes(data, blockStart, blockEnd, head, prev, hashBits, hashMask, prevMask)
@@ -208,12 +296,37 @@ pub fun CompressWithOptions(data: List[U8], opts: CompressOptions) -> List[U8] {
 		}
 
 		// 3. LZ77 match finding for Compressed_Block
-		let lz = BuildLzBlock(data, blockStart, blockEnd, windowSize, chainDepth, useLazy, head, prev, hashBits, hashMask, prevMask, reps)
-		let blkBuf = EncodeLiteralsAndSequences(lz.literals, lz.seqLl, lz.seqMl, lz.seqOfVal, llBase, llExtra, mlBase, mlExtra, predLlEnc, predOfEnc, predMlEnc)
+		let lz = BuildLzBlock(
+			data,
+			blockStart,
+			blockEnd,
+			windowSize,
+			chainDepth,
+			useLazy,
+			head,
+			prev,
+			hashBits,
+			hashMask,
+			prevMask,
+			reps,
+		)
+		let blkBuf = EncodeLiteralsAndSequences(
+			lz.literals,
+			lz.seqLl,
+			lz.seqMl,
+			lz.seqOfVal,
+			llBase,
+			llExtra,
+			mlBase,
+			mlExtra,
+			predLlEnc,
+			predOfEnc,
+			predMlEnc,
+		)
 
 		// Emit Compressed_Block only if strictly smaller than Raw_Block
 		if blkBuf.Len() < blockLen {
-			PushLeU24(out, blkBuf.Len() << 3 | 2 << 1 | lastBit)
+			PushLeU24(out, (blkBuf.Len() << 3) | (2 << 1) | lastBit)
 			AppendSlice(out, blkBuf, 0, blkBuf.Len())
 			reps = lz.reps
 		} else {

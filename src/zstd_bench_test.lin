@@ -20,7 +20,7 @@ fun ZstdBenchRandom(n: I64) -> List[U8] {
 	var i: I64 = 0
 	for i < n {
 		rng = rng * 6364136223846793005 as U64 + 1442695040888963407 as U64
-		out.Push((rng >> 33 & 0xFF as U64) as U8)
+		out.Push(((rng >> 33) & (0xFF as U64)) as U8)
 		i += 1
 	}
 	out
@@ -30,28 +30,28 @@ fun ZstdBenchRandom(n: I64) -> List[U8] {
 fun BenchCompressTiny_48B_L3(b: ^testing.Bench) {
 	let data = StringToBytes("record_1: zstandard tiny benchmark payload; repeated!")
 	b.SetBytes(data.Len())
-	b.Iter(() => { b.Keep(CompressLevel(data, 3)) })
+	b.Iter { => b.Keep(CompressLevel(data, 3)) }
 }
 
 @Bench
 fun BenchCompressText_64KB_L3(b: ^testing.Bench) {
 	let data = ZstdBenchText(64)
 	b.SetBytes(data.Len())
-	b.Iter(() => { b.Keep(CompressLevel(data, 3)) })
+	b.Iter { => b.Keep(CompressLevel(data, 3)) }
 }
 
 @Bench
 fun BenchCompressText_64KB_L9(b: ^testing.Bench) {
 	let data = ZstdBenchText(64)
 	b.SetBytes(data.Len())
-	b.Iter(() => { b.Keep(CompressLevel(data, 9)) })
+	b.Iter { => b.Keep(CompressLevel(data, 9)) }
 }
 
 @Bench
 fun BenchCompressRandom_16KB_L3(b: ^testing.Bench) {
 	let data = ZstdBenchRandom(16384)
 	b.SetBytes(data.Len())
-	b.Iter(() => { b.Keep(CompressLevel(data, 3)) })
+	b.Iter { => b.Keep(CompressLevel(data, 3)) }
 }
 
 @Bench
@@ -59,7 +59,7 @@ fun BenchDecompressText_64KB(b: ^testing.Bench) {
 	let data = ZstdBenchText(64)
 	let compressed = CompressLevel(data, 3)
 	b.SetBytes(data.Len())
-	b.Iter(() => { b.Keep(Decompress(compressed)) })
+	b.Iter { => b.Keep(Decompress(compressed)) }
 }
 
 @Bench
@@ -67,14 +67,14 @@ fun BenchDecompressRandom_16KB(b: ^testing.Bench) {
 	let data = ZstdBenchRandom(16384)
 	let compressed = CompressLevel(data, 3)
 	b.SetBytes(data.Len())
-	b.Iter(() => { b.Keep(Decompress(compressed)) })
+	b.Iter { => b.Keep(Decompress(compressed)) }
 }
 
 @Bench
 fun BenchXxh64_64KB(b: ^testing.Bench) {
 	let data = ZstdBenchRandom(65536)
 	b.SetBytes(65536)
-	b.Iter(() => { b.Keep(Xxh64(data)) })
+	b.Iter { => b.Keep(Xxh64(data)) }
 }
 
 @Bench
@@ -85,14 +85,20 @@ fun BenchDecompressStreamText_64KB(b: ^testing.Bench) {
 	let chunks: List[List[U8]] = []
 	var i: I64 = 0
 	for i < compressed.Len() {
-		let n = if i + 4096 < compressed.Len() { 4096 } else { compressed.Len() - i }
+		let n = if i + 4096 < compressed.Len() {
+			4096
+		} else {
+			compressed.Len() - i
+		}
 		let chunk: List[U8] = []
 		AppendSlice(chunk, compressed, i, n)
 		chunks.Push(chunk)
 		i += n
 	}
 	b.SetBytes(data.Len())
-	b.Iter(() => { b.Keep(DecompressStreamChunks(chunks, DEFAULT_MAX_OUTPUT_BYTES)) })
+	b.Iter { =>
+		b.Keep(DecompressStreamChunks(chunks, DEFAULT_MAX_OUTPUT_BYTES))
+	}
 }
 
 @Bench
@@ -103,8 +109,8 @@ fun BenchCompressReuse_64KB_L3(b: ^testing.Bench) {
 	let out = List[U8].WithCapacity(65536)
 	comp.CompressInto(data, opts, out)
 	b.SetBytes(data.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		comp.CompressInto(data, opts, out)
 		b.Keep(out.Len())
-	})
+	}
 }

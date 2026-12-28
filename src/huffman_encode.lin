@@ -64,7 +64,12 @@ fun CountLiteralFreqs(literals: List[U8], var freqs: Array[I64, 256]) -> struct(
 	.(distinct, maxSym)
 }
 
-fun EncodeHuffmanWithFreqs(literals: List[U8], freqs: Array[I64, 256], maxSym: I64, s: HuffScratch) -> struct(Bool, List[U8], Bool) {
+fun EncodeHuffmanWithFreqs(
+	literals: List[U8],
+	freqs: Array[I64, 256],
+	maxSym: I64,
+	s: HuffScratch,
+) -> struct(Bool, List[U8], Bool) {
 	let n = literals.Len()
 	let bitLens = BuildLimitedBitLengthsInto(freqs, maxSym, MAX_HUFFMAN_BITS, s)
 
@@ -86,11 +91,13 @@ fun EncodeHuffmanWithFreqs(literals: List[U8], freqs: Array[I64, 256], maxSym: I
 	i = 0
 	for i <= maxSym {
 		if bitLens[i] > 0 {
-			kraftSum += 1 << actualMaxBits - bitLens[i]
+			kraftSum += 1 << (actualMaxBits - bitLens[i])
 		}
 		i += 1
 	}
-	if kraftSum != targetKraft { return .(false, [], false) }
+	if kraftSum != targetKraft {
+		return .(false, [], false)
+	}
 
 	// Compute weights (0..maxSym) and canonical prefix codes matching BuildHuffmanDecTable
 	let weights = s.weights
@@ -151,8 +158,12 @@ fun EncodeHuffmanWithFreqs(literals: List[U8], freqs: Array[I64, 256], maxSym: I
 	i = 0
 	for i < numExplicit {
 		let hi = weights[i]
-		let lo = if i + 1 < numExplicit { weights[i + 1] } else { 0 }
-		payload.Push(((hi & 0x0F) << 4 | lo & 0x0F) as U8)
+		let lo = if i + 1 < numExplicit {
+			weights[i + 1]
+		} else {
+			0
+		}
+		payload.Push((((hi & 0x0F) << 4) | (lo & 0x0F)) as U8)
 		i += 2
 	}
 
@@ -167,7 +178,9 @@ fun EncodeHuffmanWithFreqs(literals: List[U8], freqs: Array[I64, 256], maxSym: I
 		}
 		let stream = bw.Finish()
 		AppendSlice(payload, stream, 0, stream.Len())
-		if payload.Len() + 4 >= n { return .(false, [], false) }
+		if payload.Len() + 4 >= n {
+			return .(false, [], false)
+		}
 		return .(true, payload, false)
 	}
 
@@ -194,7 +207,9 @@ fun EncodeHuffmanWithFreqs(literals: List[U8], freqs: Array[I64, 256], maxSym: I
 			p -= 1
 		}
 		let st = bw.Finish()
-		if sIdx < 3 && st.Len() > 65535 { return .(false, [], false) }
+		if sIdx < 3 && st.Len() > 65535 {
+			return .(false, [], false)
+		}
 		sIdx += 1
 	}
 
@@ -206,20 +221,26 @@ fun EncodeHuffmanWithFreqs(literals: List[U8], freqs: Array[I64, 256], maxSym: I
 	AppendSlice(payload, s.stream2, 0, s.stream2.Len())
 	AppendSlice(payload, s.stream3, 0, s.stream3.Len())
 
-	if payload.Len() + 6 >= n { return .(false, [], false) }
+	if payload.Len() + 6 >= n {
+		return .(false, [], false)
+	}
 	.(true, payload, true)
 }
 
 /// Attempts to Huffman-encode `literals` using RFC 8878 direct weights (when max byte <= 128),
 /// reusing scratch buffers in `s`. The returned payload aliases `s.payload` until the next call.
 fun TryEncodeHuffmanLiteralsInto(literals: List[U8], s: HuffScratch) -> struct(Bool, List[U8], Bool) {
-	if literals.Len() < 32 { return .(false, [], false) }
+	if literals.Len() < 32 {
+		return .(false, [], false)
+	}
 	var freqs: Array[I64, 256] = Array.Zero()
 	let stats = CountLiteralFreqs(literals, var freqs)
 	let distinct = stats.0
 	let maxSym = stats.1
 	// Direct representation supports weights for symbols 0..127 plus 1 implicit symbol (maxSym <= 128)
-	if distinct < 2 || maxSym > 128 || maxSym == 0 { return .(false, [], false) }
+	if distinct < 2 || maxSym > 128 || maxSym == 0 {
+		return .(false, [], false)
+	}
 	EncodeHuffmanWithFreqs(literals, freqs, maxSym, s)
 }
 
@@ -228,12 +249,16 @@ fun TryEncodeHuffmanLiteralsInto(literals: List[U8], s: HuffScratch) -> struct(B
 /// otherwise `(false, [], false)`.
 fun TryEncodeHuffmanLiterals(literals: List[U8]) -> struct(Bool, List[U8], Bool) {
 	let n = literals.Len()
-	if n < 32 { return .(false, [], false) }
+	if n < 32 {
+		return .(false, [], false)
+	}
 	var freqs: Array[I64, 256] = Array.Zero()
 	let stats = CountLiteralFreqs(literals, var freqs)
 	let distinct = stats.0
 	let maxSym = stats.1
-	if distinct < 2 || maxSym > 128 || maxSym == 0 { return .(false, [], false) }
+	if distinct < 2 || maxSym > 128 || maxSym == 0 {
+		return .(false, [], false)
+	}
 	let symCap = maxSym + 1
 	let treeCap = distinct * 2
 	let stream0 = List[U8].WithCapacity(if n < 1024 { n + 16 } else { (n + 3) / 4 + 16 })
@@ -253,9 +278,21 @@ fun TryEncodeHuffmanLiterals(literals: List[U8]) -> struct(Bool, List[U8], Bool)
 		codes: List[I64].WithCapacity(symCap)
 		payload: List[U8].WithCapacity(n)
 		stream0: stream0
-		stream1: if n < 1024 { stream0 } else { List[U8].WithCapacity((n + 3) / 4 + 16) }
-		stream2: if n < 1024 { stream0 } else { List[U8].WithCapacity((n + 3) / 4 + 16) }
-		stream3: if n < 1024 { stream0 } else { List[U8].WithCapacity((n + 3) / 4 + 16) }
+		stream1: if n < 1024 {
+			stream0
+		} else {
+			List[U8].WithCapacity((n + 3) / 4 + 16)
+		}
+		stream2: if n < 1024 {
+			stream0
+		} else {
+			List[U8].WithCapacity((n + 3) / 4 + 16)
+		}
+		stream3: if n < 1024 {
+			stream0
+		} else {
+			List[U8].WithCapacity((n + 3) / 4 + 16)
+		}
 	}
 	EncodeHuffmanWithFreqs(literals, freqs, maxSym, s)
 }

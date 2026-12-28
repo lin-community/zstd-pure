@@ -2,10 +2,14 @@ import std.sync
 
 /// Encodes a literals length `ll >= 0` into `(llCode, extraVal, extraBits)`.
 fun EncodeLlCode(ll: I64, llBase: Slice[I64], llBits: Slice[I64]) -> struct(I64, I64, I64) {
-	if ll < 16 { return .(ll, 0, 0) }
+	if ll < 16 {
+		return .(ll, 0, 0)
+	}
 	var code: I64 = 16
 	for code < 35 {
-		if ll < llBase[code + 1] { return .(code, ll - llBase[code], llBits[code]) }
+		if ll < llBase[code + 1] {
+			return .(code, ll - llBase[code], llBits[code])
+		}
 		code += 1
 	}
 	.(35, ll - llBase[35], llBits[35])
@@ -13,10 +17,14 @@ fun EncodeLlCode(ll: I64, llBase: Slice[I64], llBits: Slice[I64]) -> struct(I64,
 
 /// Encodes a match length `ml >= 3` into `(mlCode, extraVal, extraBits)`.
 fun EncodeMlCode(ml: I64, mlBase: Slice[I64], mlBits: Slice[I64]) -> struct(I64, I64, I64) {
-	if ml < 35 { return .(ml - 3, 0, 0) }
+	if ml < 35 {
+		return .(ml - 3, 0, 0)
+	}
 	var code: I64 = 32
 	for code < 52 {
-		if ml < mlBase[code + 1] { return .(code, ml - mlBase[code], mlBits[code]) }
+		if ml < mlBase[code + 1] {
+			return .(code, ml - mlBase[code], mlBits[code])
+		}
 		code += 1
 	}
 	.(52, ml - mlBase[52], mlBits[52])
@@ -78,5 +86,5 @@ fun BuildZstdStaticTables() -> ZstdStaticTables {
 let ZSTD_STATIC_ONCE: sync.Once[ZstdStaticTables] = sync.Once[ZstdStaticTables].New()
 
 fun ZstdStaticTablesGet() -> ZstdStaticTables {
-	ZSTD_STATIC_ONCE.GetOrInit(() => BuildZstdStaticTables())
+	ZSTD_STATIC_ONCE.GetOrInit(=> BuildZstdStaticTables())
 }

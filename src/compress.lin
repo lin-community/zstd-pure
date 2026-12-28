@@ -12,7 +12,9 @@ const COMP_MAX_SKIP_STEP: I64 = 64
 @NoGC
 @Inline
 fun IncompressibleStep(missCount: I64) -> I64 {
-	if missCount <= 0 { return 1 }
+	if missCount <= 0 {
+		return 1
+	}
 	let step = 1 + (missCount >> COMP_SKIP_STRENGTH)
 	if step > COMP_MAX_SKIP_STEP {
 		COMP_MAX_SKIP_STEP
@@ -23,59 +25,61 @@ fun IncompressibleStep(missCount: I64) -> I64 {
 
 fun WriteRawOrRleLiteralsHeader(out: List[U8], litType: I64, regenSize: I64) {
 	if regenSize < 32 {
-		out.Push((regenSize << 3 | litType) as U8)
+		out.Push(((regenSize << 3) | litType) as U8)
 	} else if regenSize < 4096 {
-		out.Push(((regenSize & 0x0F) << 4 | 1 << 2 | litType) as U8)
-		out.Push((regenSize >> 4 & 0xFF) as U8)
+		out.Push((((regenSize & 0x0F) << 4) | (1 << 2) | litType) as U8)
+		out.Push(((regenSize >> 4) & 0xFF) as U8)
 	} else {
-		out.Push(((regenSize & 0x0F) << 4 | 3 << 2 | litType) as U8)
-		out.Push((regenSize >> 4 & 0xFF) as U8)
-		out.Push((regenSize >> 12 & 0xFF) as U8)
+		out.Push((((regenSize & 0x0F) << 4) | (3 << 2) | litType) as U8)
+		out.Push(((regenSize >> 4) & 0xFF) as U8)
+		out.Push(((regenSize >> 12) & 0xFF) as U8)
 	}
 }
 
 fun WriteCompressedLiteralsHeader(out: List[U8], regenSize: I64, compSize: I64, fourStreams: Bool) {
 	if !fourStreams && regenSize < 1024 && compSize < 1024 {
 		// Size_Format = 0 (1 stream, 10-bit regen + 10-bit comp, 3 bytes)
-		let v = regenSize & 0x3FF | (compSize & 0x3FF) << 10
-		out.Push(((v & 0x0F) << 4 | 2) as U8)
-		out.Push((v >> 4 & 0xFF) as U8)
-		out.Push((v >> 12 & 0xFF) as U8)
+		let v = (regenSize & 0x3FF) | ((compSize & 0x3FF) << 10)
+		out.Push((((v & 0x0F) << 4) | 2) as U8)
+		out.Push(((v >> 4) & 0xFF) as U8)
+		out.Push(((v >> 12) & 0xFF) as U8)
 	} else if regenSize < 1024 && compSize < 1024 {
 		// Size_Format = 1 (4 streams, 10-bit regen + 10-bit comp, 3 bytes)
-		let v = regenSize & 0x3FF | (compSize & 0x3FF) << 10
-		out.Push(((v & 0x0F) << 4 | 1 << 2 | 2) as U8)
-		out.Push((v >> 4 & 0xFF) as U8)
-		out.Push((v >> 12 & 0xFF) as U8)
+		let v = (regenSize & 0x3FF) | ((compSize & 0x3FF) << 10)
+		out.Push((((v & 0x0F) << 4) | (1 << 2) | 2) as U8)
+		out.Push(((v >> 4) & 0xFF) as U8)
+		out.Push(((v >> 12) & 0xFF) as U8)
 	} else if regenSize < 16384 && compSize < 16384 {
 		// Size_Format = 2 (4 streams, 14-bit regen + 14-bit comp, 4 bytes)
-		let v = regenSize & 0x3FFF | (compSize & 0x3FFF) << 14
-		out.Push(((v & 0x0F) << 4 | 2 << 2 | 2) as U8)
-		out.Push((v >> 4 & 0xFF) as U8)
-		out.Push((v >> 12 & 0xFF) as U8)
-		out.Push((v >> 20 & 0xFF) as U8)
+		let v = (regenSize & 0x3FFF) | ((compSize & 0x3FFF) << 14)
+		out.Push((((v & 0x0F) << 4) | (2 << 2) | 2) as U8)
+		out.Push(((v >> 4) & 0xFF) as U8)
+		out.Push(((v >> 12) & 0xFF) as U8)
+		out.Push(((v >> 20) & 0xFF) as U8)
 	} else {
 		// Size_Format = 3 (4 streams, 18-bit regen + 18-bit comp, 5 bytes)
-		let v = (regenSize & 0x3FFFF) as U64 | (compSize & 0x3FFFF) as U64 << 18 as U64
-		out.Push(((v & 0x0F as U64) << 4 as U64 | 3 as U64 << 2 as U64 | 2 as U64) as U8)
-		out.Push((v >> 4 as U64 & 0xFF as U64) as U8)
-		out.Push((v >> 12 as U64 & 0xFF as U64) as U8)
-		out.Push((v >> 20 as U64 & 0xFF as U64) as U8)
-		out.Push((v >> 28 as U64 & 0xFF as U64) as U8)
+		let v = ((regenSize & 0x3FFFF) as U64) | (((compSize & 0x3FFFF) as U64) << (18 as U64))
+		out.Push((((v & (0x0F as U64)) << (4 as U64)) | ((3 as U64) << (2 as U64)) | (2 as U64)) as U8)
+		out.Push(((v >> (4 as U64)) & (0xFF as U64)) as U8)
+		out.Push(((v >> (12 as U64)) & (0xFF as U64)) as U8)
+		out.Push(((v >> (20 as U64)) & (0xFF as U64)) as U8)
+		out.Push(((v >> (28 as U64)) & (0xFF as U64)) as U8)
 	}
 }
 
 fun Hash4(data: List[U8], pos: I64, hashBits: I64, hashMask: I64) -> I64 {
 	let v = ReadLeU32(data, pos) as U64
-	let h = v * 2654435761 as U64 >> (32 - hashBits) as U64
-	(h & hashMask as U64) as I64
+	let h = (v * 2654435761 as U64) >> ((32 - hashBits) as U64)
+	(h & (hashMask as U64)) as I64
 }
 
 fun MatchLenAtScalar(data: List[U8], a: I64, b: I64, limit: I64) -> I64 {
 	let maxLen = limit - b
 	var len: I64 = 0
 	for len + 8 <= maxLen {
-		if ReadLeU64(data, a + len) != ReadLeU64(data, b + len) { break }
+		if ReadLeU64(data, a + len) != ReadLeU64(data, b + len) {
+			break
+		}
 		len += 8
 	}
 	for len < maxLen && data[a + len] == data[b + len] {
@@ -86,7 +90,8 @@ fun MatchLenAtScalar(data: List[U8], a: I64, b: I64, limit: I64) -> I64 {
 
 fun MatchLenAt(data: List[U8], a: I64, b: I64, limit: I64) -> I64 {
 	let maxLen = limit - b
-	if maxLen >= 16 && a >= 0 && b >= 0 && limit <= data.Len() && a + maxLen <= data.Len() && (HasSimd32() || HasSimd16()) {
+	if maxLen >= 16 && a >= 0 && b >= 0 && limit <= data.Len() && a + maxLen <= data.Len() &&
+			(HasSimd32() || HasSimd16()) {
 		let use32 = HasSimd32()
 		var len: I64 = 0
 		fixed (data) {
@@ -100,7 +105,9 @@ fun MatchLenAt(data: List[U8], a: I64, b: I64, limit: I64) -> I64 {
 						let va = simd.U8x32.Load(p + a + len)
 						let vb = simd.U8x32.Load(p + b + len)
 						let mask = va.EqMask(vb)
-						if mask != 0xFFFFFFFFu32 { return len + bits.TrailingZeros32(~mask) }
+						if mask != 0xFFFFFFFFu32 {
+							return len + bits.TrailingZeros32(~mask)
+						}
 						len += 32
 					}
 				}
@@ -108,7 +115,9 @@ fun MatchLenAt(data: List[U8], a: I64, b: I64, limit: I64) -> I64 {
 					let va = simd.U8x16.Load(p + a + len)
 					let vb = simd.U8x16.Load(p + b + len)
 					let mask = va.EqMask(vb)
-					if mask != 0xFFFFu32 { return len + bits.TrailingZeros32(~mask) }
+					if mask != 0xFFFFu32 {
+						return len + bits.TrailingZeros32(~mask)
+					}
 					len += 16
 				}
 				for len < maxLen && p[a + len] == p[b + len] {
@@ -122,11 +131,15 @@ fun MatchLenAt(data: List[U8], a: I64, b: I64, limit: I64) -> I64 {
 }
 
 fun IsAllSameByteScalar(data: List[U8], start: I64, end: I64) -> Bool {
-	if end - start < 2 { return false }
+	if end - start < 2 {
+		return false
+	}
 	let first = data[start]
 	var i = start + 1
 	for i < end {
-		if data[i] != first { return false }
+		if data[i] != first {
+			return false
+		}
 		i += 1
 	}
 	true
@@ -134,7 +147,9 @@ fun IsAllSameByteScalar(data: List[U8], start: I64, end: I64) -> Bool {
 
 fun IsAllSameByte(data: List[U8], start: I64, end: I64) -> Bool {
 	let count = end - start
-	if count < 2 { return false }
+	if count < 2 {
+		return false
+	}
 	if count >= 16 && start >= 0 && end <= data.Len() && (HasSimd32() || HasSimd16()) {
 		let first = data[start]
 		let use32 = HasSimd32()
@@ -148,18 +163,24 @@ fun IsAllSameByte(data: List[U8], start: I64, end: I64) -> Bool {
 					let needle32 = simd.U8x32.Splat(first)
 					for i + 32 <= end {
 						let chunk = simd.U8x32.Load(p + i)
-						if chunk.EqMask(needle32) != 0xFFFFFFFFu32 { return false }
+						if chunk.EqMask(needle32) != 0xFFFFFFFFu32 {
+							return false
+						}
 						i += 32
 					}
 				}
 				let needle16 = simd.U8x16.Splat(first)
 				for i + 16 <= end {
 					let chunk = simd.U8x16.Load(p + i)
-					if chunk.EqMask(needle16) != 0xFFFFu32 { return false }
+					if chunk.EqMask(needle16) != 0xFFFFu32 {
+						return false
+					}
 					i += 16
 				}
 				for i < end {
-					if p[i] != first { return false }
+					if p[i] != first {
+						return false
+					}
 					i += 1
 				}
 				return true
@@ -181,7 +202,21 @@ struct EncodedSeq {
 	ofExBits: I64
 }
 
-fun EncodeSequencesSectionInto(out: List[U8], seqLl: List[I64], seqMl: List[I64], seqOfVal: List[I64], llBase: Slice[I64], llExtra: Slice[I64], mlBase: Slice[I64], mlExtra: Slice[I64], predLlEnc: FseEncTable, predOfEnc: FseEncTable, predMlEnc: FseEncTable, seqs: List[EncodedSeq], streamBuf: List[U8]) {
+fun EncodeSequencesSectionInto(
+	out: List[U8],
+	seqLl: List[I64],
+	seqMl: List[I64],
+	seqOfVal: List[I64],
+	llBase: Slice[I64],
+	llExtra: Slice[I64],
+	mlBase: Slice[I64],
+	mlExtra: Slice[I64],
+	predLlEnc: FseEncTable,
+	predOfEnc: FseEncTable,
+	predMlEnc: FseEncTable,
+	seqs: List[EncodedSeq],
+	streamBuf: List[U8],
+) {
 	let numSeq = seqLl.Len()
 	if numSeq == 0 {
 		out.Push(0 as U8)
@@ -198,7 +233,7 @@ fun EncodeSequencesSectionInto(out: List[U8], seqLl: List[I64], seqMl: List[I64]
 		out.Push(255 as U8)
 		let rem = numSeq - 0x7F00
 		out.Push((rem & 0xFF) as U8)
-		out.Push((rem >> 8 & 0xFF) as U8)
+		out.Push(((rem >> 8) & 0xFF) as U8)
 	}
 
 	// Precompute codes and extra bits into a single compact sequence array (9 parallel lists -> 1 list)
@@ -248,7 +283,7 @@ fun EncodeSequencesSectionInto(out: List[U8], seqLl: List[I64], seqMl: List[I64]
 	let ofMode = if ofIsRle { 1 } else { 0 }
 	let mlMode = if mlIsRle { 1 } else { 0 }
 
-	out.Push((llMode << 6 | ofMode << 4 | mlMode << 2) as U8)
+	out.Push(((llMode << 6) | (ofMode << 4) | (mlMode << 2)) as U8)
 	if llIsRle {
 		out.Push(llFirst as U8)
 	}
@@ -264,9 +299,21 @@ fun EncodeSequencesSectionInto(out: List[U8], seqLl: List[I64], seqMl: List[I64]
 
 	let last = numSeq - 1
 	let lastSeq = seqs[last]
-	var llState = if llIsRle { 0 } else { predLlEnc.firstState[lastSeq.llCode] }
-	var mlState = if mlIsRle { 0 } else { predMlEnc.firstState[lastSeq.mlCode] }
-	var ofState = if ofIsRle { 0 } else { predOfEnc.firstState[lastSeq.ofCode] }
+	var llState = if llIsRle {
+		0
+	} else {
+		predLlEnc.firstState[lastSeq.llCode]
+	}
+	var mlState = if mlIsRle {
+		0
+	} else {
+		predMlEnc.firstState[lastSeq.mlCode]
+	}
+	var ofState = if ofIsRle {
+		0
+	} else {
+		predOfEnc.firstState[lastSeq.ofCode]
+	}
 
 	// Last sequence extra bits in reverse of decode order (decode: OF, ML, LL -> encode: LL, ML, OF)
 	bw.WriteBits(lastSeq.llExVal, lastSeq.llExBits)
@@ -316,7 +363,19 @@ fun EncodeSequencesSectionInto(out: List[U8], seqLl: List[I64], seqMl: List[I64]
 	AppendSlice(out, streamBytes, 0, streamBytes.Len())
 }
 
-fun EncodeSequencesSection(out: List[U8], seqLl: List[I64], seqMl: List[I64], seqOfVal: List[I64], llBase: Slice[I64], llExtra: Slice[I64], mlBase: Slice[I64], mlExtra: Slice[I64], predLlEnc: FseEncTable, predOfEnc: FseEncTable, predMlEnc: FseEncTable) {
+fun EncodeSequencesSection(
+	out: List[U8],
+	seqLl: List[I64],
+	seqMl: List[I64],
+	seqOfVal: List[I64],
+	llBase: Slice[I64],
+	llExtra: Slice[I64],
+	mlBase: Slice[I64],
+	mlExtra: Slice[I64],
+	predLlEnc: FseEncTable,
+	predOfEnc: FseEncTable,
+	predMlEnc: FseEncTable,
+) {
 	let numSeq = seqLl.Len()
 	if numSeq == 0 {
 		out.Push(0 as U8)
@@ -324,7 +383,21 @@ fun EncodeSequencesSection(out: List[U8], seqLl: List[I64], seqMl: List[I64], se
 	}
 	let seqs = List[EncodedSeq].WithCapacity(numSeq)
 	let streamBuf = List[U8].WithCapacity(numSeq * 4 + 16)
-	EncodeSequencesSectionInto(out, seqLl, seqMl, seqOfVal, llBase, llExtra, mlBase, mlExtra, predLlEnc, predOfEnc, predMlEnc, seqs, streamBuf)
+	EncodeSequencesSectionInto(
+		out,
+		seqLl,
+		seqMl,
+		seqOfVal,
+		llBase,
+		llExtra,
+		mlBase,
+		mlExtra,
+		predLlEnc,
+		predOfEnc,
+		predMlEnc,
+		seqs,
+		streamBuf,
+	)
 }
 
 struct RepOffsets {
@@ -336,7 +409,9 @@ struct RepOffsets {
 def RepOffsets {
 	fun EncodeOffsetAndUpdate(var self, litLen: I64, offset: I64) -> I64 {
 		if litLen > 0 {
-			if offset == self.rep1 { return 1 }
+			if offset == self.rep1 {
+				return 1
+			}
 			if offset == self.rep2 {
 				self.rep2 = self.rep1
 				self.rep1 = offset
@@ -378,9 +453,24 @@ def RepOffsets {
 	}
 }
 
-fun FindBestMatch(data: List[U8], pos: I64, blockEnd: I64, windowSize: I64, chainDepth: I64, head: List[I64], prev: List[I64], hashBits: I64, hashMask: I64, windowMask: I64, litLen: I64, reps: RepOffsets) -> struct(I64, I64) {
+fun FindBestMatch(
+	data: List[U8],
+	pos: I64,
+	blockEnd: I64,
+	windowSize: I64,
+	chainDepth: I64,
+	head: List[I64],
+	prev: List[I64],
+	hashBits: I64,
+	hashMask: I64,
+	windowMask: I64,
+	litLen: I64,
+	reps: RepOffsets,
+) -> struct(I64, I64) {
 	let maxAvail = blockEnd - pos
-	if maxAvail < 3 { return .(0, 0) }
+	if maxAvail < 3 {
+		return .(0, 0)
+	}
 
 	var bestLen: I64 = 0
 	var bestOff: I64 = 0
@@ -407,12 +497,15 @@ fun FindBestMatch(data: List[U8], pos: I64, blockEnd: I64, windowSize: I64, chai
 		}
 		if candOff > 0 && candOff <= pos && candOff <= windowSize {
 			let candPos = pos - candOff
-			if data[candPos + bestLen] == data[pos + bestLen] && data[candPos] == data[pos] && data[candPos + 1] == data[pos + 1] && data[candPos + 2] == data[pos + 2] {
+			if data[candPos + bestLen] == data[pos + bestLen] && data[candPos] == data[pos] &&
+					data[candPos + 1] == data[pos + 1] && data[candPos + 2] == data[pos + 2] {
 				let ml = MatchLenAt(data, candPos, pos, blockEnd)
 				if ml >= 3 && ml > bestLen {
 					bestLen = ml
 					bestOff = candOff
-					if bestLen >= 128 || bestLen >= maxAvail { break }
+					if bestLen >= 128 || bestLen >= maxAvail {
+						break
+					}
 				}
 			}
 		}
@@ -425,25 +518,31 @@ fun FindBestMatch(data: List[U8], pos: I64, blockEnd: I64, windowSize: I64, chai
 
 	// 2. Hash chain search (minimum match length 4 for non-repeat offsets)
 	let posTag = ReadLeU32(data, pos)
-	let h = (posTag as U64 * 2654435761 as U64 >> (32 - hashBits) as U64 & hashMask as U64) as I64
+	let h = (((posTag as U64 * 2654435761 as U64) >> ((32 - hashBits) as U64)) & (hashMask as U64)) as I64
 	var cand = head[h]
 	var steps: I64 = 0
 	for cand >= 0 && steps < chainDepth {
 		let off = pos - cand
-		if off <= 0 || off > windowSize { break }
+		if off <= 0 || off > windowSize {
+			break
+		}
 		if data[cand + bestLen] == data[pos + bestLen] && ReadLeU32(data, cand) == posTag {
 			let ml = MatchLenAt(data, cand, pos, blockEnd)
 			if ml >= 4 {
 				// Prefer strictly longer match, or equal length if closer than non-repeat best
-				if ml > bestLen || ml == bestLen && bestOff > off && bestLen >= 4 {
+				if ml > bestLen || (ml == bestLen && bestOff > off && bestLen >= 4) {
 					bestLen = ml
 					bestOff = off
-					if bestLen >= 128 || bestLen >= maxAvail { break }
+					if bestLen >= 128 || bestLen >= maxAvail {
+						break
+					}
 				}
 			}
 		}
 		let nextCand = prev[cand & windowMask]
-		if nextCand >= cand { break }
+		if nextCand >= cand {
+			break
+		}
 		cand = nextCand
 		steps += 1
 	}
@@ -451,7 +550,15 @@ fun FindBestMatch(data: List[U8], pos: I64, blockEnd: I64, windowSize: I64, chai
 	.(bestLen, bestOff)
 }
 
-fun InsertHash(data: List[U8], pos: I64, head: List[I64], prev: List[I64], hashBits: I64, hashMask: I64, windowMask: I64) {
+fun InsertHash(
+	data: List[U8],
+	pos: I64,
+	head: List[I64],
+	prev: List[I64],
+	hashBits: I64,
+	hashMask: I64,
+	windowMask: I64,
+) {
 	if pos + 4 <= data.Len() {
 		let h = Hash4(data, pos, hashBits, hashMask)
 		prev[pos & windowMask] = head[h]
@@ -470,7 +577,11 @@ struct CompHashTables {
 /// Scales the LZ77 hash table size with the input size so short inputs do not pay for a
 /// full 32K-entry table, while larger inputs keep the full 15-bit table for compression ratio.
 fun CompHashBits(n: I64) -> I64 {
-	let target = if n >= COMP_MAX_HASH_SIZE / 2 { COMP_MAX_HASH_SIZE } else { n * 2 }
+	let target = if n >= COMP_MAX_HASH_SIZE / 2 {
+		COMP_MAX_HASH_SIZE
+	} else {
+		n * 2
+	}
 	var bits: I64 = 4
 	var size: I64 = 16
 	for size < target && bits < COMP_MAX_HASH_BITS {
@@ -497,13 +608,13 @@ fun WriteZstdFrameHeader(out: List[U8], n: I64, opts: CompressOptions, windowSiz
 	if useSingleSeg {
 		// Single_Segment_Flag = 1 (no Window_Descriptor byte)
 		if n <= 255 {
-			out.Push((0 << 6 | 1 << 5 | checksumBit) as U8)
+			out.Push(((0 << 6) | (1 << 5) | checksumBit) as U8)
 			out.Push(n as U8)
 		} else if n <= 65791 {
-			out.Push((1 << 6 | 1 << 5 | checksumBit) as U8)
+			out.Push(((1 << 6) | (1 << 5) | checksumBit) as U8)
 			PushLeU16(out, n - 256)
 		} else {
-			out.Push((2 << 6 | 1 << 5 | checksumBit) as U8)
+			out.Push(((2 << 6) | (1 << 5) | checksumBit) as U8)
 			PushLeU32(out, n as U32)
 		}
 	} else {
@@ -513,15 +624,15 @@ fun WriteZstdFrameHeader(out: List[U8], n: I64, opts: CompressOptions, windowSiz
 			out.Push(checksumBit as U8)
 			out.Push(wdByte as U8)
 		} else if n >= 256 && n <= 65791 {
-			out.Push((1 << 6 | checksumBit) as U8)
+			out.Push(((1 << 6) | checksumBit) as U8)
 			out.Push(wdByte as U8)
 			PushLeU16(out, n - 256)
 		} else if n <= 0xFFFFFFFF {
-			out.Push((2 << 6 | checksumBit) as U8)
+			out.Push(((2 << 6) | checksumBit) as U8)
 			out.Push(wdByte as U8)
 			PushLeU32(out, n as U32)
 		} else {
-			out.Push((3 << 6 | checksumBit) as U8)
+			out.Push(((3 << 6) | checksumBit) as U8)
 			out.Push(wdByte as U8)
 			PushLeU64(out, n as U64)
 		}
@@ -529,7 +640,9 @@ fun WriteZstdFrameHeader(out: List[U8], n: I64, opts: CompressOptions, windowSiz
 }
 
 fun FillI64MinusOne(dst: List[I64], count: I64) {
-	if count <= 0 { return }
+	if count <= 0 {
+		return
+	}
 	dst.Clear()
 	dst.Reserve(count)
 	// SAFETY: `dst.Reserve(count)` guarantees capacity >= `count`, and the
