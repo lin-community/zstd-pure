@@ -1,0 +1,609 @@
+@file:When(BuildTarget.IS_TEST)
+
+// Exhaustive decompression-bomb and corrupt-input fail-closed security test suite.
+
+import std.testing
+
+fun AssertOutputLimitExceeded[T](t: ^testing.Test, res: Result[T, ZstdError], label: String) {
+	match res {
+		.Ok(_) => t.Fail("expected OutputLimitExceeded for " + label + ", got Ok")
+		.Err(e) => {
+			match e {
+				.OutputLimitExceeded(_, _) => t.Assert(e.Message().Len() > 0)
+				_ => t.Fail("expected OutputLimitExceeded for " + label + ", got: " + e.Message())
+			}
+		}
+	}
+}
+
+fun AssertInvalidOffset[T](t: ^testing.Test, res: Result[T, ZstdError], label: String) {
+	match res {
+		.Ok(_) => t.Fail("expected InvalidOffset for " + label + ", got Ok")
+		.Err(e) => {
+			match e {
+				.InvalidOffset(_) => t.Assert(e.Message().Len() > 0)
+				_ => t.Fail("expected InvalidOffset for " + label + ", got: " + e.Message())
+			}
+		}
+	}
+}
+
+fun AssertCorruptFseTable[T](t: ^testing.Test, res: Result[T, ZstdError], label: String) {
+	match res {
+		.Ok(_) => t.Fail("expected CorruptFseTable for " + label + ", got Ok")
+		.Err(e) => {
+			match e {
+				.CorruptFseTable(_) => t.Assert(e.Message().Len() > 0)
+				_ => t.Fail("expected CorruptFseTable for " + label + ", got: " + e.Message())
+			}
+		}
+	}
+}
+
+fun AssertCorruptHuffmanTable[T](t: ^testing.Test, res: Result[T, ZstdError], label: String) {
+	match res {
+		.Ok(_) => t.Fail("expected CorruptHuffmanTable for " + label + ", got Ok")
+		.Err(e) => {
+			match e {
+				.CorruptHuffmanTable(_) => t.Assert(e.Message().Len() > 0)
+				_ => t.Fail("expected CorruptHuffmanTable for " + label + ", got: " + e.Message())
+			}
+		}
+	}
+}
+
+fun AssertCorruptLiterals[T](t: ^testing.Test, res: Result[T, ZstdError], label: String) {
+	match res {
+		.Ok(_) => t.Fail("expected CorruptLiterals for " + label + ", got Ok")
+		.Err(e) => {
+			match e {
+				.CorruptLiterals(_) => t.Assert(e.Message().Len() > 0)
+				_ => t.Fail("expected CorruptLiterals for " + label + ", got: " + e.Message())
+			}
+		}
+	}
+}
+
+fun AssertCorruptSequences[T](t: ^testing.Test, res: Result[T, ZstdError], label: String) {
+	match res {
+		.Ok(_) => t.Fail("expected CorruptSequences for " + label + ", got Ok")
+		.Err(e) => {
+			match e {
+				.CorruptSequences(_) => t.Assert(e.Message().Len() > 0)
+				_ => t.Fail("expected CorruptSequences for " + label + ", got: " + e.Message())
+			}
+		}
+	}
+}
+
+/// Wraps a raw compressed-block payload inside a minimal valid non-single-segment frame
+/// (128 KiB window, no FCS, no checksum).
+fun WrapCompressedBlockFrame(blockPayload: List[U8]) -> List[U8] {
+	let frame: List[U8] = []
+	PushLeU32(frame, ZSTD_MAGIC)
+	frame.Push(0x00 as U8) // FHD: non-single-segment, no FCS, no checksum, no dict
+	frame.Push(0x38 as U8) // WD: exponent=7 -> 128 KiB window
+	PushLeU24(frame, (blockPayload.Len() << 3) | (2 << 1) | 1) // Last=1, Type=2 (Compressed)
+	AppendSlice(frame, blockPayload, 0, blockPayload.Len())
+	frame
+}
+
+/// Builds a compressed block with raw literals and a single RLE-table sequence `(llCode, ofCode, mlCode)`
+/// plus a raw sequence bitstream (exact bytes).
+fun BuildSingleRleSeqCompressedBlock(
+	rawLiterals: List[U8],
+	llSym: U8,
+	ofSym: U8,
+	mlSym: U8,
+	bitstream: List[U8],
+) -> List[U8] {
+	let blk: List[U8] = []
+	WriteRawOrRleLiteralsHeader(blk, 0, rawLiterals.Len())
+	AppendSlice(blk, rawLiterals, 0, rawLiterals.Len())
+	blk.Push(1 as U8) // numSeq = 1
+	blk.Push(((1 << 6) | (1 << 4) | (1 << 2)) as U8) // LL=RLE, OF=RLE, ML=RLE
+	blk.Push(llSym)
+	blk.Push(ofSym)
+	blk.Push(mlSym)
+	AppendSlice(blk, bitstream, 0, bitstream.Len())
+	blk
+}
+
+@Test
+fun TestDecompressBoundedDecompressionBombs(t: ^testing.Test) {
+	// 1. Single-segment frame declaring 4 GiB FCS in 13 bytes -> must fail closed BEFORE allocating.
+	let singleSeg4GiB: List[U8] = []
+	PushLeU32(singleSeg4GiB, ZSTD_MAGIC)
+	singleSeg4GiB.Push(0xE0 as U8) // fcsFlag=3 (8B), singleSegment=1
+	PushLeU64(singleSeg4GiB, 0x100000000 as U64) // 4 GiB
+	AssertOutputLimitExceeded(t, DecompressBounded(singleSeg4GiB, 1024), "single-segment 4 GiB FCS")
+	var stream4GiB = NewStreamDecoder(1024)
+	AssertOutputLimitExceeded(t, stream4GiB.Feed(singleSeg4GiB), "stream single-segment 4 GiB FCS")
+
+	// 2. Non-single-segment frame declaring 1 TiB FCS in 14 bytes -> OutputLimitExceeded before alloc.
+	let oneTiB: List[U8] = []
+	PushLeU32(oneTiB, ZSTD_MAGIC)
+	oneTiB.Push(0xC0 as U8) // fcsFlag=3 (8B), singleSegment=0
+	oneTiB.Push(0x00 as U8) // 1 KiB window
+	PushLeU64(oneTiB, 0x10000000000 as U64) // 1 TiB
+	AssertOutputLimitExceeded(t, DecompressBounded(oneTiB, 4096), "1 TiB declared FCS")
+
+	// 3. U64.Max (18 EiB) FCS in 14 bytes -> fails closed before alloc.
+	let u64MaxFcs: List[U8] = []
+	PushLeU32(u64MaxFcs, ZSTD_MAGIC)
+	u64MaxFcs.Push(0xC0 as U8)
+	u64MaxFcs.Push(0x00 as U8)
+	PushLeU64(u64MaxFcs, 0xFFFFFFFFFFFFFFFF as U64)
+	AssertIsZstdErr(t, DecompressBounded(u64MaxFcs, 4096), "U64.Max declared FCS")
+
+	// 4. Oversized Window_Descriptor (wd=0xF8 -> ~2 TiB) -> WindowSizeTooLarge.
+	let hugeWindow: List[U8] = []
+	PushLeU32(hugeWindow, ZSTD_MAGIC)
+	hugeWindow.Push(0x00 as U8) // no FCS
+	hugeWindow.Push(0xF8 as U8) // exponent=31
+	PushLeU24(hugeWindow, 1) // empty last raw block
+	match DecompressBounded(hugeWindow, 4096) {
+		.Ok(_) => t.Fail("expected WindowSizeTooLarge")
+		.Err(e) => {
+			match e {
+				.WindowSizeTooLarge(_) => t.Assert(true)
+				_ => t.Fail("expected WindowSizeTooLarge, got: " + e.Message())
+			}
+		}
+	}
+
+	// 5. Tiny 10-byte RLE_Block bomb with NO FCS expanding to 128 KiB.
+	let rleBomb: List[U8] = []
+	PushLeU32(rleBomb, ZSTD_MAGIC)
+	rleBomb.Push(0x00 as U8) // no FCS
+	rleBomb.Push(0x38 as U8) // 128 KiB window
+	PushLeU24(rleBomb, (MAX_BLOCK_SIZE << 3) | (1 << 1) | 1) // Last=1, Type=1 (RLE), 128 KiB
+	rleBomb.Push(0x00 as U8)
+	t.Equal(rleBomb.Len(), 10)
+	AssertOutputLimitExceeded(t, DecompressBounded(rleBomb, 1024), "tiny 128 KiB RLE bomb @ 1 KiB")
+	AssertOutputLimitExceeded(t, DecompressBounded(rleBomb, MAX_BLOCK_SIZE - 1), "RLE bomb @ limit-1")
+	match DecompressBounded(rleBomb, MAX_BLOCK_SIZE) {
+		.Ok(dec) => t.Equal(dec.Len(), MAX_BLOCK_SIZE)
+		.Err(e) => t.Fail("RLE bomb @ exact limit must succeed: " + e.Message())
+	}
+	var rleStreamDec = NewStreamDecoder(1024)
+	AssertOutputLimitExceeded(t, rleStreamDec.Feed(rleBomb), "stream tiny 128 KiB RLE bomb")
+
+	// 6. Chained multi-RLE-block bomb (10 * 128 KiB = 1.25 MiB in 46 bytes, NO FCS).
+	let multiRleBomb: List[U8] = []
+	PushLeU32(multiRleBomb, ZSTD_MAGIC)
+	multiRleBomb.Push(0x00 as U8)
+	multiRleBomb.Push(0x38 as U8)
+	var blkIdx: I64 = 0
+	for blkIdx < 10 {
+		let lastBit = if blkIdx == 9 { 1 } else { 0 }
+		PushLeU24(multiRleBomb, (MAX_BLOCK_SIZE << 3) | (1 << 1) | lastBit)
+		multiRleBomb.Push(0x41 as U8)
+		blkIdx += 1
+	}
+	t.Equal(multiRleBomb.Len(), 46)
+	AssertOutputLimitExceeded(t, DecompressBounded(multiRleBomb, 200000), "multi-RLE 1.25 MiB bomb")
+	AssertOutputLimitExceeded(
+		t,
+		DecompressStreamChunks(SplitByteChunks(multiRleBomb, 7), 200000),
+		"stream multi-RLE 1.25 MiB bomb",
+	)
+
+	// 7. Tiny Compressed_Block with RLE_Literals_Block claiming 128 KiB literals (NO FCS).
+	// Must fail closed in DecodeLiteralsSection BEFORE reserving/filling 128 KiB!
+	let rleLitBlk: List[U8] = []
+	WriteRawOrRleLiteralsHeader(rleLitBlk, 1, MAX_BLOCK_SIZE) // RLE_Literals_Block, 128 KiB
+	rleLitBlk.Push(0x5A as U8)
+	rleLitBlk.Push(0 as U8) // numSeq = 0
+	let rleLitBomb = WrapCompressedBlockFrame(rleLitBlk)
+	t.Assert(rleLitBomb.Len() <= 16)
+	AssertOutputLimitExceeded(t, DecompressBounded(rleLitBomb, 64), "RLE literals 128 KiB bomb @ 64B")
+	var rleLitStream = NewStreamDecoder(64)
+	AssertOutputLimitExceeded(t, rleLitStream.Feed(rleLitBomb), "stream RLE literals bomb @ 64B")
+
+	// 8. Tiny Compressed_Block with Compressed_Literals_Block claiming 65536 regenSize (NO FCS).
+	// Must fail closed in DecodeLiteralsSection BEFORE allocating or running Huffman decode!
+	let huffLitBlk: List[U8] = []
+	WriteCompressedLiteralsHeader(huffLitBlk, 65536, 4, true)
+	huffLitBlk.Push(0x80 as U8)
+	huffLitBlk.Push(0x10 as U8)
+	huffLitBlk.Push(0x01 as U8)
+	huffLitBlk.Push(0x01 as U8)
+	huffLitBlk.Push(0x00 as U8)
+	let huffLitBomb = WrapCompressedBlockFrame(huffLitBlk)
+	AssertOutputLimitExceeded(t, DecompressBounded(huffLitBomb, 64), "Huffman literals 64 KiB bomb @ 64B")
+
+	// 9. Real libzstd 23-byte streaming 64 KiB zeros frame (NO FCS!) bounded below 64 KiB.
+	let libzstdBomb = PyVecZeros64KNoFcsCsum()
+	t.Assert(libzstdBomb.Len() <= 32)
+	AssertOutputLimitExceeded(t, DecompressBounded(libzstdBomb, 4096), "real libzstd 64 KiB bomb @ 4 KiB")
+	AssertOutputLimitExceeded(t, DecompressBounded(libzstdBomb, 65535), "real libzstd 64 KiB bomb @ 65535")
+	AssertOutputLimitExceeded(
+		t,
+		DecompressStreamChunks(SplitByteChunks(libzstdBomb, 5), 4096),
+		"stream real libzstd 64 KiB bomb",
+	)
+
+	// 10. Boundary limits: maxOutputBytes == 0 and maxOutputBytes < 0.
+	match DecompressBounded(PyVecEmptyL3Csum(), 0) {
+		.Ok(dec) => t.Equal(dec.Len(), 0)
+		.Err(e) => t.Fail("empty frame with maxOutputBytes=0 must succeed: " + e.Message())
+	}
+	AssertOutputLimitExceeded(t, DecompressBounded(PyVecOneByteL3Csum(), 0), "1B frame @ limit=0")
+	AssertOutputLimitExceeded(t, DecompressBounded(PyVecEmptyL3Csum(), -1), "empty frame @ limit=-1")
+	var negDec = NewStreamDecoder(-1)
+	AssertOutputLimitExceeded(t, negDec.Feed(PyVecEmptyL3Csum()), "stream @ limit=-1")
+}
+
+@Test
+fun TestCorruptHeaderMagicChecksumAndTruncation(t: ^testing.Test) {
+	// 1. Bad magic numbers (including near-misses for ZSTD_MAGIC and skippable range).
+	let badMagics: List[U32] = [
+		0x00000000 as U32, 0xDEADBEEF as U32, 0xFD2FB529 as U32, 0x184D2A4F as U32,
+		0x184D2A60 as U32,
+	]
+	for m in badMagics {
+		let buf: List[U8] = []
+		PushLeU32(buf, m)
+		buf.Push(0x20 as U8)
+		match DecompressBounded(buf, 1024) {
+			.Ok(_) => t.Fail("expected InvalidMagic for 0x" + HexU32(m))
+			.Err(e) => {
+				match e {
+					.InvalidMagic(got) => t.Equal(got, m)
+					_ => t.Fail("expected InvalidMagic, got: " + e.Message())
+				}
+			}
+		}
+	}
+
+	// 2. Reserved header bit set (bit 3 = 0x08) on both single-segment and non-single-segment.
+	let resSingle = CloneBytes(PyVecOneByteL3Csum())
+	resSingle[4] = ((resSingle[4] as I64) | 0x08) as U8
+	match DecompressBounded(resSingle, 1024) {
+		.Ok(_) => t.Fail("expected ReservedBitSet (single-segment)")
+		.Err(e) => {
+			match e {
+				.ReservedBitSet => t.Assert(true)
+				_ => t.Fail("expected ReservedBitSet, got: " + e.Message())
+			}
+		}
+	}
+	let resStream = CloneBytes(PyVecZeros64KNoFcsCsum())
+	resStream[4] = ((resStream[4] as I64) | 0x08) as U8
+	match DecompressBounded(resStream, 1024) {
+		.Ok(_) => t.Fail("expected ReservedBitSet (non-single-segment)")
+		.Err(e) => {
+			match e {
+				.ReservedBitSet => t.Assert(true)
+				_ => t.Fail("expected ReservedBitSet, got: " + e.Message())
+			}
+		}
+	}
+
+	// 3. Invalid block type 3 (both last=0 and last=1) -> ReservedBlockType.
+	let lastFlags: List[I64] = [0, 1]
+	for lb in lastFlags {
+		let badBlk: List[U8] = []
+		PushLeU32(badBlk, ZSTD_MAGIC)
+		badBlk.Push(0x00 as U8)
+		badBlk.Push(0x38 as U8)
+		PushLeU24(badBlk, (3 << 1) | lb)
+		match DecompressBounded(badBlk, 1024) {
+			.Ok(_) => t.Fail("expected ReservedBlockType (last=${lb})")
+			.Err(e) => {
+				match e {
+					.ReservedBlockType => t.Assert(true)
+					_ => t.Fail("expected ReservedBlockType, got: " + e.Message())
+				}
+			}
+		}
+	}
+
+	// 4. Exhaustive single-bit flip across all 32 bits of the XXH64 checksum trailer.
+	let asciiFrame = PyVecAsciiL3Csum()
+	let csumStart = asciiFrame.Len() - 4
+	var bit: I64 = 0
+	for bit < 32 {
+		let mangled = CloneBytes(asciiFrame)
+		let byteOff = csumStart + bit / 8
+		let mask = 1 << (bit % 8)
+		mangled[byteOff] = ((mangled[byteOff] as I64) ^ mask) as U8
+		match DecompressBounded(mangled, 8192) {
+			.Ok(_) => t.Fail("flipped checksum bit ${bit} must fail")
+			.Err(e) => {
+				match e {
+					.ChecksumMismatch(_, _) => t.Assert(true)
+					_ => t.Fail("expected ChecksumMismatch for bit ${bit}, got: " + e.Message())
+				}
+			}
+		}
+		bit += 1
+	}
+
+	// 5. Exhaustive truncation across every single byte offset of header + body + checksum.
+	let framesToTruncate: List[List[U8]] = [
+		PyVecAsciiL3Csum(), PyVecZeros64KNoFcsCsum(), VecTinyRaw(),
+	]
+	for full in framesToTruncate {
+		var cut: I64 = 0
+		for cut < full.Len() {
+			let prefix = SliceBytes(full, 0, cut)
+			AssertIsZstdErr(t, DecompressBounded(prefix, 131072), "one-shot truncation cut=${cut}")
+			var sdec = NewStreamDecoder(131072)
+			let feedRes = sdec.Feed(prefix)
+			if let .Ok(_) = feedRes {
+				AssertIsZstdErr(t, sdec.Finish(), "stream Finish truncation cut=${cut}")
+			}
+			cut += 1
+		}
+	}
+
+	// 6. Truncated header variants (dictID 1/2/4B, FCS 2/4/8B, skippable header & body).
+	let truncHeaders: List[List[U8]] = [
+		[
+			0x28 as U8, 0xB5 as U8, 0x2F as U8, 0xFD as U8, 0x21 as U8,
+		],
+		[
+			0x28 as U8, 0xB5 as U8, 0x2F as U8, 0xFD as U8, 0x22 as U8, 0x01 as U8,
+		],
+		[
+			0x28 as U8, 0xB5 as U8, 0x2F as U8, 0xFD as U8, 0x23 as U8, 0x01 as U8, 0x02 as U8,
+		],
+		[
+			0x28 as U8, 0xB5 as U8, 0x2F as U8, 0xFD as U8, 0x60 as U8, 0x01 as U8,
+		],
+		[
+			0x28 as U8, 0xB5 as U8, 0x2F as U8, 0xFD as U8, 0xA0 as U8, 0x01 as U8, 0x02 as U8,
+		],
+		[
+			0x28 as U8, 0xB5 as U8, 0x2F as U8, 0xFD as U8, 0xE0 as U8, 0x01 as U8, 0x02 as U8,
+			0x03 as U8,
+		],
+		[
+			0x50 as U8, 0x2A as U8, 0x4D as U8, 0x18 as U8, 0x04 as U8, 0x00 as U8,
+		],
+		[
+			0x50 as U8, 0x2A as U8, 0x4D as U8, 0x18 as U8, 0x04 as U8, 0x00 as U8, 0x00 as U8,
+			0x00 as U8, 0xAA as U8,
+		],
+	]
+	// 1B dictID missing
+	// 2B dictID truncated
+	// 4B dictID truncated
+	// 2B FCS truncated
+	// 4B FCS truncated
+	// 8B FCS truncated
+	// skippable header truncated
+	// skippable body truncated
+	for hdr in truncHeaders {
+		AssertIsZstdErr(t, DecompressBounded(hdr, 1024), "truncated header variant")
+	}
+}
+
+@Test
+fun TestCorruptFseAndHuffmanTables(t: ^testing.Test) {
+	// 1. FSE sequence table accuracy log exceeding RFC 8878 maxLog (LL > 9, OF > 8, ML > 9).
+	// LL mode=2 (FSE), rawLog=5 -> accuracyLog=10 (> 9)
+	let badLlLogBlk: List[U8] = [0x00 as U8, 0x01 as U8, (2 << 6) as U8, 0x05 as U8, 0xFF as U8]
+	AssertCorruptFseTable(t, DecompressBounded(WrapCompressedBlockFrame(badLlLogBlk), 1024), "LL FSE accuracyLog=10")
+
+	// OF mode=2 (FSE), LL=predefined(0), rawLog=4 -> accuracyLog=9 (> 8)
+	let badOfLogBlk: List[U8] = [0x00 as U8, 0x01 as U8, (2 << 4) as U8, 0x04 as U8, 0xFF as U8]
+	AssertCorruptFseTable(t, DecompressBounded(WrapCompressedBlockFrame(badOfLogBlk), 1024), "OF FSE accuracyLog=9")
+
+	// ML mode=2 (FSE), LL=0, OF=0, rawLog=5 -> accuracyLog=10 (> 9)
+	let badMlLogBlk: List[U8] = [0x00 as U8, 0x01 as U8, (2 << 2) as U8, 0x05 as U8, 0xFF as U8]
+	AssertCorruptFseTable(t, DecompressBounded(WrapCompressedBlockFrame(badMlLogBlk), 1024), "ML FSE accuracyLog=10")
+
+	// 2. FSE RLE sequence table symbol exceeding maxSymbol (LL > 35, OF > 31, ML > 52).
+	let badLlRle: List[U8] = [0x00 as U8, 0x01 as U8, (1 << 6) as U8, 36 as U8, 0x01 as U8]
+	AssertCorruptFseTable(t, DecompressBounded(WrapCompressedBlockFrame(badLlRle), 1024), "LL RLE symbol 36")
+	let badOfRle: List[U8] = [0x00 as U8, 0x01 as U8, (1 << 4) as U8, 32 as U8, 0x01 as U8]
+	AssertCorruptFseTable(t, DecompressBounded(WrapCompressedBlockFrame(badOfRle), 1024), "OF RLE symbol 32")
+	let badMlRle: List[U8] = [0x00 as U8, 0x01 as U8, (1 << 2) as U8, 53 as U8, 0x01 as U8]
+	AssertCorruptFseTable(t, DecompressBounded(WrapCompressedBlockFrame(badMlRle), 1024), "ML RLE symbol 53")
+
+	// 3. FSE probability distribution zero-run overflow and incomplete probability sum.
+	// 3a. rawLog=0 (accuracyLog=5), symbol 0 has prob=0 (bits 4..8 = 00001), followed by 2-bit rep=3 runs exceeding maxSymbol=35.
+	let fseZeroRunOverflow: List[U8] = [
+		0x00 as U8, 0x01 as U8, (2 << 6) as U8, 0x10 as U8, 0xFE as U8, 0xFF as U8, 0xFF as U8,
+		0xFF as U8,
+	]
+	AssertCorruptFseTable(
+		t,
+		DecompressBounded(WrapCompressedBlockFrame(fseZeroRunOverflow), 1024),
+		"FSE zero-run overflow",
+	)
+
+	// 3b. rawLog=1 (accuracyLog=6, tableSize=64), 36 symbols all with prob=-1 (all-zero bits) -> remaining=29 != 1.
+	let fseBadSum: List[U8] = [0x00 as U8, 0x01 as U8, (2 << 6) as U8, 0x01 as U8]
+	AppendRepeated(fseBadSum, 0x00 as U8, 32)
+	AssertCorruptFseTable(
+		t,
+		DecompressBounded(WrapCompressedBlockFrame(fseBadSum), 1024),
+		"FSE incomplete probability sum",
+	)
+
+	// 4. Repeat sequence table mode (mode=3) with no preceding table.
+	let repLl: List[U8] = [0x00 as U8, 0x01 as U8, (3 << 6) as U8, 0x01 as U8]
+	AssertCorruptSequences(t, DecompressBounded(WrapCompressedBlockFrame(repLl), 1024), "repeat LL without prior")
+	let repOf: List[U8] = [0x00 as U8, 0x01 as U8, (3 << 4) as U8, 0x01 as U8]
+	AssertCorruptSequences(t, DecompressBounded(WrapCompressedBlockFrame(repOf), 1024), "repeat OF without prior")
+	let repMl: List[U8] = [0x00 as U8, 0x01 as U8, (3 << 2) as U8, 0x01 as U8]
+	AssertCorruptSequences(t, DecompressBounded(WrapCompressedBlockFrame(repMl), 1024), "repeat ML without prior")
+
+	// 5. Reserved sequence mode bits (bits 0..1 != 0), trailing bytes after numSeq==0, missing sentinel bit.
+	let resModeBits: List[U8] = [0x00 as U8, 0x01 as U8, 0x01 as U8, 0x01 as U8]
+	AssertCorruptSequences(t, DecompressBounded(WrapCompressedBlockFrame(resModeBits), 1024), "reserved seq mode bits")
+	let trailingZeroSeq: List[U8] = [0x00 as U8, 0x00 as U8, 0xAB as U8]
+	AssertCorruptSequences(
+		t,
+		DecompressBounded(WrapCompressedBlockFrame(trailingZeroSeq), 1024),
+		"trailing bytes after 0 seq",
+	)
+	let noSentinelBlk = BuildSingleRleSeqCompressedBlock(StringToBytes("abcd"), 4 as U8, 0 as U8, 0 as U8, [0x00 as U8])
+	AssertCorruptSequences(
+		t,
+		DecompressBounded(WrapCompressedBlockFrame(noSentinelBlk), 1024),
+		"missing seq sentinel bit",
+	)
+
+	// 6. Huffman direct 4-bit weight > 11 (0x0C in high nibble).
+	let badHuffWeight: List[U8] = []
+	WriteCompressedLiteralsHeader(badHuffWeight, 4, 3, false)
+	badHuffWeight.Push(0x81 as U8) // direct, 2 explicit weights
+	badHuffWeight.Push(0xC1 as U8) // weight 0 = 12 (> 11!)
+	badHuffWeight.Push(0x80 as U8)
+	badHuffWeight.Push(0x00 as U8) // numSeq = 0
+	AssertCorruptHuffmanTable(t, DecompressBounded(WrapCompressedBlockFrame(badHuffWeight), 1024), "direct weight > 11")
+
+	// 7. Huffman all-zero direct weights (weightSum == 0).
+	let zeroHuffWeights: List[U8] = []
+	WriteCompressedLiteralsHeader(zeroHuffWeights, 4, 3, false)
+	zeroHuffWeights.Push(0x81 as U8) // 2 explicit weights
+	zeroHuffWeights.Push(0x00 as U8) // both 0
+	zeroHuffWeights.Push(0x80 as U8)
+	zeroHuffWeights.Push(0x00 as U8)
+	AssertCorruptHuffmanTable(
+		t,
+		DecompressBounded(WrapCompressedBlockFrame(zeroHuffWeights), 1024),
+		"zero Huffman weights",
+	)
+
+	// 8. Huffman leftover last weight not a power of 2 (weights [2, 2, 1] -> sum=5, leftover=3).
+	let badKraftHuff: List[U8] = []
+	WriteCompressedLiteralsHeader(badKraftHuff, 4, 4, false)
+	badKraftHuff.Push(0x82 as U8) // 3 explicit weights
+	badKraftHuff.Push(0x22 as U8) // w0=2, w1=2
+	badKraftHuff.Push(0x10 as U8) // w2=1
+	badKraftHuff.Push(0x80 as U8)
+	badKraftHuff.Push(0x00 as U8)
+	AssertCorruptHuffmanTable(
+		t,
+		DecompressBounded(WrapCompressedBlockFrame(badKraftHuff), 1024),
+		"non-pow2 leftover weight",
+	)
+
+	// 9. Huffman FSE-compressed weights compSize == 0 or exceeding payload, and FSE log > 6.
+	let zeroFseHuff: List[U8] = []
+	WriteCompressedLiteralsHeader(zeroFseHuff, 4, 2, false)
+	zeroFseHuff.Push(0x00 as U8) // compSize = 0
+	zeroFseHuff.Push(0x80 as U8)
+	zeroFseHuff.Push(0x00 as U8)
+	AssertCorruptHuffmanTable(t, DecompressBounded(WrapCompressedBlockFrame(zeroFseHuff), 1024), "FSE huff compSize=0")
+
+	let overFseHuff: List[U8] = []
+	WriteCompressedLiteralsHeader(overFseHuff, 4, 3, false)
+	overFseHuff.Push(0x20 as U8) // compSize = 32 > remaining 2 bytes
+	overFseHuff.Push(0x00 as U8)
+	overFseHuff.Push(0x80 as U8)
+	overFseHuff.Push(0x00 as U8)
+	AssertCorruptHuffmanTable(
+		t,
+		DecompressBounded(WrapCompressedBlockFrame(overFseHuff), 1024),
+		"FSE huff compSize > payload",
+	)
+
+	let badFseLogHuff: List[U8] = []
+	WriteCompressedLiteralsHeader(badFseLogHuff, 4, 4, false)
+	badFseLogHuff.Push(0x02 as U8) // compSize = 2
+	badFseLogHuff.Push(0x02 as U8) // rawLog=2 -> accuracyLog=7 (> maxLog=6 for Huffman FSE weights)
+	badFseLogHuff.Push(0x80 as U8)
+	badFseLogHuff.Push(0x80 as U8)
+	badFseLogHuff.Push(0x00 as U8)
+	AssertCorruptFseTable(t, DecompressBounded(WrapCompressedBlockFrame(badFseLogHuff), 1024), "FSE huff accuracyLog=7")
+
+	// 10. 4-stream Huffman jump table exceeding compressed literals payload.
+	let badJumpTable: List[U8] = []
+	WriteCompressedLiteralsHeader(badJumpTable, 16, 10, true)
+	badJumpTable.Push(0x80 as U8) // 1 explicit weight (sym 0)
+	badJumpTable.Push(0x10 as U8) // w0 = 1 -> implicit w1 = 1 (valid 2-symbol Huffman table, 2 bytes)
+	PushLeU16(badJumpTable, 50) // s1Size = 50 > remaining 2 bytes!
+	PushLeU16(badJumpTable, 1)
+	PushLeU16(badJumpTable, 1)
+	badJumpTable.Push(0x80 as U8)
+	badJumpTable.Push(0x80 as U8)
+	badJumpTable.Push(0x00 as U8)
+	AssertCorruptLiterals(
+		t,
+		DecompressBounded(WrapCompressedBlockFrame(badJumpTable), 1024),
+		"4-stream jump table overflow",
+	)
+}
+
+@Test
+fun TestInvalidMatchOffsetsFailClosed(t: ^testing.Test) {
+	// 1. Offset == 0 via RFC 8878 §3.1.1.5 special case:
+	//    litLen == 0, offsetVal == 3 (ofCode = 1, extra = 1 -> (1<<1)+1 = 3), initial rep1 == 1
+	//    -> resolved offset = rep1 - 1 = 0 -> InvalidOffset(0)!
+	//    Encode 1 extra bit (1) + sentinel bit (1) -> byte 0b00000011 = 0x03.
+	let zeroOffBlk = BuildSingleRleSeqCompressedBlock([], 0 as U8, 1 as U8, 0 as U8, [0x03 as U8])
+	// llCode = 0 -> litLen = 0
+	// ofCode = 1 -> 1 extra bit -> offsetVal = 2 + 1 = 3
+	// mlCode = 0 -> matchLen = 3
+	match DecompressBounded(WrapCompressedBlockFrame(zeroOffBlk), 1024) {
+		.Ok(_) => t.Fail("expected InvalidOffset(0)")
+		.Err(e) => {
+			match e {
+				.InvalidOffset(off) => t.Equal(off, 0)
+				_ => t.Fail("expected InvalidOffset(0), got: " + e.Message())
+			}
+		}
+	}
+
+	// 2. Explicit offset > output.Len():
+	//    litLen = 2 ("AB"), ofCode = 3, extra = 2 -> offsetVal = 8 + 2 = 10 -> offset = 10 - 3 = 7 > 2!
+	//    Extra bits for ofCode=3: value 2 (3 bits: 010), plus sentinel 1 -> 0b1010 = 0x0A.
+	let overOutBlk = BuildSingleRleSeqCompressedBlock(StringToBytes("AB"), 2 as U8, 3 as U8, 0 as U8, [0x0A as U8])
+	// llCode = 2 -> litLen = 2
+	// ofCode = 3 -> 3 extra bits
+	// mlCode = 0 -> matchLen = 3
+	AssertInvalidOffset(t, DecompressBounded(WrapCompressedBlockFrame(overOutBlk), 1024), "offset > output.Len()")
+
+	// 3. Repeat offset > output.Len() when output is empty (litLen = 0, offsetVal = 1 -> rep2 = 4 > 0).
+	//    ofCode = 0 -> 0 extra bits -> offsetVal = 1. Sentinel bit only -> 0x01.
+	let repOverEmptyBlk = BuildSingleRleSeqCompressedBlock([], 0 as U8, 0 as U8, 0 as U8, [0x01 as U8])
+	// llCode = 0 -> litLen = 0
+	// ofCode = 0 -> offsetVal = 1 -> rep2 = 4
+	// mlCode = 0 -> matchLen = 3
+	AssertInvalidOffset(t, DecompressBounded(WrapCompressedBlockFrame(repOverEmptyBlk), 1024), "rep2 > empty output")
+
+	// 4. Cross-frame isolation: Frame 1 outputs 17 bytes ("Hello, Zstandard!"),
+	//    Frame 2 tries to match at offset = 4 with 0 literals in Frame 2 (4 <= total output, 4 > frameAvail=0).
+	let crossFrame = ConcatByteParts([VecTinyRaw(), WrapCompressedBlockFrame(repOverEmptyBlk)])
+	AssertInvalidOffset(t, DecompressBounded(crossFrame, 1024), "cross-frame offset reference")
+	AssertInvalidOffset(
+		t,
+		DecompressStreamChunks(SplitByteChunks(crossFrame, 7), 1024),
+		"stream cross-frame offset reference",
+	)
+
+	// 5. Offset > windowSize (even though offset <= frameAvail):
+	//    1 KiB window (wd=0x00), two 1024-byte RLE blocks (2048 bytes emitted),
+	//    then a compressed block requesting offset = 1500 (offsetVal = 1503 = 1024 + 479 -> ofCode=10, extra=479).
+	//    479 = 0x1DF (10 bits), plus sentinel 1 at bit 10 -> 0x5DF -> LE bytes [0xDF, 0x05].
+	let winFrame: List[U8] = []
+	PushLeU32(winFrame, ZSTD_MAGIC)
+	winFrame.Push(0x00 as U8) // no FCS, non-single-segment
+	winFrame.Push(0x00 as U8) // wd=0x00 -> windowSize = 1024
+	PushLeU24(winFrame, (1024 << 3) | (1 << 1) | 0) // RLE 1024 bytes (not last)
+	winFrame.Push(0x41 as U8)
+	PushLeU24(winFrame, (1024 << 3) | (1 << 1) | 0) // RLE 1024 bytes (not last -> 2048 bytes total)
+	winFrame.Push(0x42 as U8)
+	let overWinBlk = BuildSingleRleSeqCompressedBlock([], 0 as U8, 10 as U8, 0 as U8, [0xDF as U8, 0x05 as U8])
+	// llCode = 0
+	// ofCode = 10 -> 10 extra bits
+	// mlCode = 0
+	PushLeU24(winFrame, (overWinBlk.Len() << 3) | (2 << 1) | 1) // Compressed block (last)
+	AppendSlice(winFrame, overWinBlk, 0, overWinBlk.Len())
+	match DecompressBounded(winFrame, 8192) {
+		.Ok(_) => t.Fail("expected InvalidOffset(1500) exceeding 1024 window")
+		.Err(e) => {
+			match e {
+				.InvalidOffset(off) => t.Equal(off, 1500)
+				_ => t.Fail("expected InvalidOffset(1500), got: " + e.Message())
+			}
+		}
+	}
+}

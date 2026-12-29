@@ -9,14 +9,14 @@ def StreamDecoder {
 		self.output.Len() - self.drainPos
 	}
 
-	/// Resets all buffering and frame state while keeping `maxOutputBytes`.
+	/// Resets all buffering and frame state while keeping `maxOutputBytes` and reusing buffers.
 	pub fun Reset(var self) {
-		self.buf = []
+		self.buf.Clear()
 		self.pos = 0
-		self.output = []
+		self.output.Clear()
 		self.drainPos = 0
 		self.fedBytes = 0
-		self.state = NewFrameDecoderState()
+		self.state.Reset()
 		self.inFrame = false
 		self.frameBlocksDone = false
 		self.frameStartOut = 0
@@ -35,7 +35,15 @@ def StreamDecoder {
 	}
 
 	fun CompactPendingInput(var self) {
-		if self.pos > 0 && (self.pos >= 65536 || self.pos >= self.buf.Len()) {
+		if self.pos == 0 {
+			return
+		}
+		if self.pos >= self.buf.Len() {
+			self.buf.Clear()
+			self.pos = 0
+			return
+		}
+		if self.pos >= 65536 {
 			let rest = CopyByteRange(self.buf, self.pos, self.buf.Len())
 			self.buf = rest
 			self.pos = 0
@@ -82,6 +90,12 @@ def StreamDecoder {
 		for true {
 			if self.inFrame {
 				if self.frameBlocksDone {
+					if self.hasContentSize {
+						let frameOutLen = self.output.Len() - self.frameStartOut
+						if frameOutLen != self.contentSize {
+							return .Err(.ContentSizeMismatch(self.contentSize, frameOutLen))
+						}
+					}
 					if self.hasChecksum {
 						if self.pos + 4 > self.buf.Len() {
 							return .Ok(.())
@@ -93,15 +107,9 @@ def StreamDecoder {
 						}
 						self.pos += 4
 					}
-					if self.hasContentSize {
-						let frameOutLen = self.output.Len() - self.frameStartOut
-						if frameOutLen != self.contentSize {
-							return .Err(.ContentSizeMismatch(self.contentSize, frameOutLen))
-						}
-					}
 					self.inFrame = false
 					self.frameBlocksDone = false
-					self.state = NewFrameDecoderState()
+					self.state.Reset()
 					self.CompactPendingInput()
 				} else {
 					if self.pos + 3 > self.buf.Len() {
@@ -195,9 +203,6 @@ def StreamDecoder {
 						if info.dictionaryId != 0 as U32 {
 							return .Err(.UnsupportedDictionary(info.dictionaryId))
 						}
-						if info.windowSize > MAX_WINDOW_SIZE {
-							return .Err(.WindowSizeTooLarge(info.windowSize))
-						}
 						if info.hasContentSize && info.contentSize > self.maxOutputBytes - self.output.Len() {
 							let got = if info.contentSize > 9223372036854775807 - self.output.Len() {
 								9223372036854775807
@@ -205,6 +210,9 @@ def StreamDecoder {
 								self.output.Len() + info.contentSize
 							}
 							return .Err(.OutputLimitExceeded(got, self.maxOutputBytes))
+						}
+						if info.windowSize > MAX_WINDOW_SIZE {
+							return .Err(.WindowSizeTooLarge(info.windowSize))
 						}
 						if info.hasContentSize && info.contentSize > 0 && info.contentSize <= 65536 {
 							self.output.Reserve(info.contentSize)
@@ -221,7 +229,7 @@ def StreamDecoder {
 						self.hasContentSize = info.hasContentSize
 						self.contentSize = info.contentSize
 						self.hasChecksum = info.hasChecksum
-						self.state = NewFrameDecoderState()
+						self.state.Reset()
 						self.pos += info.headerSize
 					}
 				}

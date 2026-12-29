@@ -10,12 +10,12 @@ Zero external dependencies, zero FFI (`[pure]`), cross-target compatible (`nativ
 
 - **XXH64 Checksum (`Xxh64`, `Xxh64WithSeed`, `ContentChecksum`)**: Full 64-bit XXHash64 implementation with seed support and RFC 8878 32-bit Content Checksum verification.
 - **Reusable Streaming Decoder (`StreamDecoder`, `NewStreamDecoder`, `NewDefaultStreamDecoder`, `DecompressStreamChunks`)**: Incremental `Feed(chunk)` / `Finish()` / `TakeOutput()` API that decodes complete blocks and frames as input arrives, supports multi-frame and skippable streams across arbitrary chunk boundaries, enforces a cumulative output cap, and can be reused via `Reset()` or `Decode(data)`. `DecompressWithLimit`/`Decompress` remain the one-shot wrappers.
-- **Full RFC 8878 Decompressor (`Decompress`, `DecompressWithLimit`, `DecompressString`, `InspectFrame`)**:
+- **Full RFC 8878 Decompressor (`Decompress`, `DecompressBounded`, `DecompressWithLimit`, `DecompressString`, `InspectFrame`)**:
   - Standard frames (`0xFD2FB528`), Skippable frames (`0x184D2A50..0x184D2A5F`), and concatenated multi-frame streams.
   - Complete Frame Header Descriptor decoding (`Frame_Content_Size`, `Single_Segment_Flag`, `Window_Descriptor`, `Content_Checksum_Flag`, `Dictionary_ID_Flag`).
   - All 3 block types: `Raw_Block`, `RLE_Block`, and `Compressed_Block`.
   - All 4 literals block types: `Raw_Literals_Block`, `RLE_Literals_Block`, `Compressed_Literals_Block` (single-stream and 4-stream canonical Huffman with both direct 4-bit weights and 2-state FSE-compressed weights), and `Treeless_Literals_Block`.
-  - Full FSE (Finite State Entropy) sequence decoding for Literals Length (LL), Match Length (ML), and Offset (OF) supporting Predefined, RLE, FSE-compressed custom tables, and Repeat modes, exact RFC 8878 §3.1.1.5 repeat-offset updates (`1, 4, 8`), overlapping match copies, and strict output-size limits (`DecompressWithLimit`).
+  - Full FSE (Finite State Entropy) sequence decoding for Literals Length (LL), Match Length (ML), and Offset (OF) supporting Predefined, RLE, FSE-compressed custom tables, and Repeat modes, exact RFC 8878 §3.1.1.5 repeat-offset updates (`1, 4, 8`), overlapping match copies, and fail-closed output-size bounds (`DecompressBounded` / `DecompressWithLimit`) checked before allocating or expanding declared content sizes, RLE blocks, or compressed/RLE literal sections.
 - **Reusable Contexts (`Compressor`, `Decompressor`)**: `Compressor.New()` with `CompressInto` / `Compress` reuses hash tables and sequence buffers across calls, and `Decompressor.New()` / `WithLimit(maxOutputBytes)` / `Decompress` provide reusable decompression.
 - **Full RFC 8878 Compressor (`Compress`, `CompressLevel`, `CompressWithOptions`, `CompressString`)**:
   - Emits RFC 8878 compliant frames with configurable compression level (`0..19`), optional XXH64 content checksum, and optional `Frame_Content_Size`. Note: `Compress` / `CompressOptions` defaults to `checksum = true` (unlike `zstd` CLI default of no checksum); pass `CompressOptions{ checksum: false }` for frames without the 4-byte trailing checksum.
@@ -28,7 +28,7 @@ Requires **Lin `>=0.22.0`**. Add `zstd-pure` to your `lin.toml` (using an identi
 
 ```toml
 [dependencies]
-zstd = { pkg = "lin-community/zstd-pure", version = "0.2.4" }
+zstd = { pkg = "lin-community/zstd-pure", version = "0.2.5" }
 ```
 
 ```bash
@@ -92,6 +92,7 @@ pub fun Main() -> I64 {
 - `CompressWithOptions(data: List[U8], opts: CompressOptions) -> List[U8]`
 - `CompressString(s: String) -> List[U8]`
 - `Decompress(data: List[U8]) -> List[U8] ! ZstdError`
+- `DecompressBounded(data: List[U8], maxOutputBytes: I64) -> List[U8] ! ZstdError`
 - `DecompressWithLimit(data: List[U8], maxOutputBytes: I64) -> List[U8] ! ZstdError`
 - `DecompressString(data: List[U8]) -> String ! ZstdError`
 - `NewStreamDecoder(maxOutputBytes: I64) -> StreamDecoder`, `NewDefaultStreamDecoder() -> StreamDecoder`
@@ -109,7 +110,7 @@ pub fun Main() -> I64 {
 ## Performance & Sharing Notes
 
 - **SIMD & `@NoGC` kernels (`>=0.22.0`, `0.2.4`)**: `MatchLenAt`, `IsAllSameByte`, `EqualBytes`, `AppendRepeated`, and `CopyMatchBytes` dispatch to `core.simd.U8x32` (AVX2) / `core.simd.U8x16` (SSE4.2 / ARM64 ASIMD) gated via `core.cpu.Has(...)` with exact scalar fallbacks (`core.bits.TrailingZeros32` for first-mismatch offset); `AppendSlice` reserves once then appends through `List.AppendSlice` (self-append safe). `src/xxh64.lin` uses a `@NoGC` fixed-pointer kernel with unaligned `U64`/`U32` loads and overflow-free bounds checks.
-- **Zero-allocation tables**: predefined FSE norm vectors and LL/ML base+extra bit tables are `.rodata` `Slice[I64]` constants (no per-call `List` allocation).
+- **Zero-allocation tables & reusable decoder scratch (`0.2.5`)**: predefined FSE norm vectors and LL/ML base+extra bit tables are `.rodata` `Slice[I64]` constants; empty decoder placeholder tables are shared via `std.sync.Once`, FSE/Huffman table construction uses stack-allocated `Array` scratch buffers, and `FrameDecoderState` / `StreamDecoder` / `Compressor` reuse backing buffers across blocks and calls.
 - **Shared byte helpers (SH-2/SH-10)**: `StringToBytes`/`BytesToString`/`EqualBytes` remain local duplicates of the workspace `bytes` package; migration is blocked because `lin-community/bytes` is not yet published in the offline registry and `path` dependencies are not allowed.
 
 ## Testing & Benchmarks

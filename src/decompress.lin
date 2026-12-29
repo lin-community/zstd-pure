@@ -89,25 +89,24 @@ struct FrameDecoderState {
 	rep1: I64
 	rep2: I64
 	rep3: I64
-}
-
-fun EmptyHuffmanTable() -> HuffmanDecTable {
-	HuffmanDecTable{ maxBits: 0; symbols: []; numBits: [] }
+	litBuf: List[U8]
 }
 
 fun NewFrameDecoderState() -> FrameDecoderState {
+	let emptyFse = EmptyFseDecTable()
 	FrameDecoderState{
 		hasHuffman: false
-		huffman: EmptyHuffmanTable()
+		huffman: EmptyHuffmanDecTable()
 		hasLl: false
-		llTable: BuildRleFseDecTable(0)
+		llTable: emptyFse
 		hasOf: false
-		ofTable: BuildRleFseDecTable(0)
+		ofTable: emptyFse
 		hasMl: false
-		mlTable: BuildRleFseDecTable(0)
+		mlTable: emptyFse
 		rep1: 1
 		rep2: 4
 		rep3: 8
+		litBuf: []
 	}
 }
 

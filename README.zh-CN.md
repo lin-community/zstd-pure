@@ -10,12 +10,12 @@
 
 - **XXH64 校验和（`Xxh64`、`Xxh64WithSeed`、`ContentChecksum`）**：完整的 64 位 XXHash64 实现（支持种子与 RFC 8878 32 位内容校验），内核采用 `@NoGC` 定指针与非对齐 `U64`/`U32` 读取及防溢出边界检查。
 - **可复用流式解码器（`StreamDecoder`、`NewStreamDecoder`、`NewDefaultStreamDecoder`、`DecompressStreamChunks`）**：增量 `Feed(chunk)` / `Finish()` / `TakeOutput()` 接口，在任意分块边界上支持多帧与 Skippable 帧，强制累计输出上限，并通过 `Reset()` 或 `Decode(data)` 复用；`DecompressWithLimit` / `Decompress` 为一次性封装。
-- **完整 RFC 8878 解压器（`Decompress`、`DecompressWithLimit`、`DecompressString`、`InspectFrame`）**：
+- **完整 RFC 8878 解压器（`Decompress`、`DecompressBounded`、`DecompressWithLimit`、`DecompressString`、`InspectFrame`）**：
   - 支持标准帧（`0xFD2FB528`）、可跳过帧（`0x184D2A50..0x184D2A5F`）与拼接多帧流。
   - 完整解析帧头描述符（`Frame_Content_Size`、`Single_Segment_Flag`、`Window_Descriptor`、`Content_Checksum_Flag`、`Dictionary_ID_Flag`）。
   - 支持全部 3 种块类型：`Raw_Block`、`RLE_Block` 与 `Compressed_Block`。
   - 支持全部 4 种字面量块类型：`Raw_Literals_Block`、`RLE_Literals_Block`、`Compressed_Literals_Block`（单流与 4 流规范哈夫曼，含直接 4 位权重与 2 状态 FSE 压缩权重）以及 `Treeless_Literals_Block`。
-  - 完整 FSE 序列解码（LL/ML/OF 支持 Predefined、RLE、自定义 FSE 表与 Repeat 模式），严格遵循 RFC 8878 §3.1.1.5 重复偏移更新（`1, 4, 8`）、重叠匹配拷贝与严格输出上限（`DecompressWithLimit`）。
+  - 完整 FSE 序列解码（LL/ML/OF 支持 Predefined、RLE、自定义 FSE 表与 Repeat 模式），严格遵循 RFC 8878 §3.1.1.5 重复偏移更新（`1, 4, 8`）、重叠匹配拷贝，并在分配或展开声明内容长度、RLE 块及压缩/RLE 字面量段之前即执行防解压炸弹上限校验（`DecompressBounded` / `DecompressWithLimit`）。
 - **可复用上下文（`Compressor`、`Decompressor`）**：`Compressor.New()` 配合 `CompressInto` / `Compress` 跨调用复用哈希表与序列缓冲（此前实测连续 64KB 压缩可降低分配 `93.4%`，仅 `14.8 KB/op`、`26.0 MB/s`），`Decompressor.New()` / `WithLimit(maxOutputBytes)` / `Decompress` 提供可复用解压。
 - **完整 RFC 8878 压缩器（`Compress`、`CompressLevel`、`CompressWithOptions`、`CompressString`）**：
   - 输出符合 RFC 8878 的帧，支持压缩级别 `0..19`、可选 XXH64 校验和与可选 `Frame_Content_Size`（默认 `checksum = true`，若需省略尾部 4 字节校验请传入 `CompressOptions{ checksum: false }`）。
@@ -28,7 +28,7 @@
 
 ```toml
 [dependencies]
-zstd = { pkg = "lin-community/zstd-pure", version = "0.2.4" }
+zstd = { pkg = "lin-community/zstd-pure", version = "0.2.5" }
 ```
 
 ```bash
@@ -92,6 +92,7 @@ pub fun Main() -> I64 {
 - `CompressWithOptions(data: List[U8], opts: CompressOptions) -> List[U8]`
 - `CompressString(s: String) -> List[U8]`
 - `Decompress(data: List[U8]) -> List[U8] ! ZstdError`
+- `DecompressBounded(data: List[U8], maxOutputBytes: I64) -> List[U8] ! ZstdError`
 - `DecompressWithLimit(data: List[U8], maxOutputBytes: I64) -> List[U8] ! ZstdError`
 - `DecompressString(data: List[U8]) -> String ! ZstdError`
 - `NewStreamDecoder(maxOutputBytes: I64) -> StreamDecoder`、`NewDefaultStreamDecoder() -> StreamDecoder`
@@ -106,7 +107,7 @@ pub fun Main() -> I64 {
 ## 性能与共享说明
 
 - **SIMD 与 `@NoGC` 内核（`>=0.22.0`，`0.2.4`）**：`MatchLenAt`、`IsAllSameByte`、`EqualBytes`、`AppendRepeated` 与 `CopyMatchBytes` 通过 `core.cpu.Has(...)` 调度至 `core.simd.U8x32`（AVX2）/ `core.simd.U8x16`（SSE4.2 / ARM64 ASIMD），并保留精确标量回退（`core.bits.TrailingZeros32` 计算首个不匹配偏移）；`AppendSlice` 预留一次容量并通过 `List.AppendSlice` 追加（支持自追加）。`src/xxh64.lin` 使用 `@NoGC` 定指针内核，配合非对齐 `U64`/`U32` 读取与防溢出边界检查。
-- **零分配常量表**：预定义 FSE 归一化表与 LL/ML 基数/附加位表均为 `.rodata` `Slice[I64]` 常量。
+- **零分配常量表与可复用解码缓冲（`0.2.5`）**：预定义 FSE 归一化表与 LL/ML 基数/附加位表均为 `.rodata` `Slice[I64]` 常量；空解码占位表通过 `std.sync.Once` 共享，FSE/Huffman 建表改用栈上 `Array` 临时缓冲，`FrameDecoderState` / `StreamDecoder` / `Compressor` 跨块与跨调用复用底层缓冲。
 - **字节辅助复用说明**：由于 `lin-community/bytes` 尚未在离线注册表发布且禁止 `path` 依赖，`StringToBytes`/`BytesToString`/`EqualBytes` 暂保留为本地实现。
 
 ## 测试与基准

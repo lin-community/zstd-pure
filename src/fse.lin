@@ -277,7 +277,10 @@ fun BuildFseDecTable(norm: Slice[I64], accuracyLog: I64) -> FseDecTable ! ZstdEr
 	}
 
 	let numSyms = norm.Len()
-	let symbolNext = List[I64].WithCapacity(numSyms)
+	if numSyms > 64 {
+		return .Err(.CorruptFseTable("FSE symbol count ${numSyms} exceeds 64"))
+	}
+	var symbolNext: Array[I64, 64] = Array.Zero()
 	var s: I64 = 0
 	for s < numSyms {
 		let p = norm[s]
@@ -287,9 +290,9 @@ fun BuildFseDecTable(norm: Slice[I64], accuracyLog: I64) -> FseDecTable ! ZstdEr
 			}
 			symbols[highThreshold] = s
 			highThreshold -= 1
-			symbolNext.Push(1)
+			symbolNext.Set(s, 1)
 		} else {
-			symbolNext.Push(p)
+			symbolNext.Set(s, p)
 		}
 		s += 1
 	}
@@ -320,7 +323,7 @@ fun BuildFseDecTable(norm: Slice[I64], accuracyLog: I64) -> FseDecTable ! ZstdEr
 	for u < tableSize {
 		let sym = symbols[u]
 		let nextState = symbolNext[sym]
-		symbolNext[sym] = nextState + 1
+		symbolNext.Set(sym, nextState + 1)
 		if nextState <= 0 {
 			return .Err(.CorruptFseTable("invalid FSE nextState"))
 		}
@@ -357,12 +360,10 @@ fun DecodeFseTable(
 		return .Err(.CorruptFseTable("accuracy log ${accuracyLog} exceeds max ${maxLog}"))
 	}
 
-	let norm = List[I64].WithCapacity(maxSymbol + 1)
-	var idx: I64 = 0
-	for idx <= maxSymbol {
-		norm.Push(0)
-		idx += 1
+	if maxSymbol < 0 || maxSymbol >= 64 {
+		return .Err(.CorruptFseTable("FSE maxSymbol ${maxSymbol} out of supported range"))
 	}
+	var norm: Array[I64, 64] = Array.Zero()
 
 	var remaining = (1 << accuracyLog) + 1
 	var threshold = 1 << accuracyLog
@@ -415,7 +416,7 @@ fun DecodeFseTable(
 			return .Err(.CorruptFseTable("normalized probability sum overflow"))
 		}
 
-		norm[symbol] = prob
+		norm.Set(symbol, prob)
 		symbol += 1
 		previousIsZero = prob == 0
 
@@ -429,7 +430,7 @@ fun DecodeFseTable(
 		return .Err(.CorruptFseTable("normalized probabilities did not sum to table size"))
 	}
 
-	let table = try BuildFseDecTable(norm.AsSlice(), accuracyLog)
+	let table = try BuildFseDecTable(norm[0..maxSymbol + 1], accuracyLog)
 	.Ok(.(table, br.BytesConsumed()))
 }
 

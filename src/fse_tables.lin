@@ -52,6 +52,8 @@ struct ZstdStaticTables {
 	llEnc: FseEncTable
 	mlEnc: FseEncTable
 	ofEnc: FseEncTable
+	emptyFse: FseDecTable
+	emptyHuff: HuffmanDecTable
 }
 
 /// Returns process-wide cached predefined FSE encode/decode tables and LL/ML code tables,
@@ -80,6 +82,8 @@ fun BuildZstdStaticTables() -> ZstdStaticTables {
 		llEnc: BuildFseEncTable(llDec, 35)
 		mlEnc: BuildFseEncTable(mlDec, 52)
 		ofEnc: BuildFseEncTable(ofDec, 28)
+		emptyFse: BuildRleFseDecTable(0)
+		emptyHuff: HuffmanDecTable{ maxBits: 0; symbols: []; numBits: [] }
 	}
 }
 
@@ -87,4 +91,12 @@ let ZSTD_STATIC_ONCE: sync.Once[ZstdStaticTables] = sync.Once[ZstdStaticTables].
 
 fun ZstdStaticTablesGet() -> ZstdStaticTables {
 	ZSTD_STATIC_ONCE.GetOrInit(=> BuildZstdStaticTables())
+}
+
+fun EmptyFseDecTable() -> FseDecTable {
+	ZstdStaticTablesGet().emptyFse
+}
+
+fun EmptyHuffmanDecTable() -> HuffmanDecTable {
+	ZstdStaticTablesGet().emptyHuff
 }

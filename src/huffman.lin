@@ -143,14 +143,8 @@ fun BuildHuffmanDecTable(weights: List[I64]) -> HuffmanDecTable ! ZstdError {
 	let lastWeight = HighBit(leftOver) + 1
 	weights.Push(lastWeight)
 
-	let rankCount = List[I64].WithCapacity(maxBits + 2)
-	let rankIdx = List[I64].WithCapacity(maxBits + 2)
-	var w: I64 = 0
-	for w <= maxBits + 1 {
-		rankCount.Push(0)
-		rankIdx.Push(0)
-		w += 1
-	}
+	var rankCount: Array[I64, 13] = Array.Zero()
+	var rankIdx: Array[I64, 13] = Array.Zero()
 
 	i = 0
 	for i < weights.Len() {
@@ -159,15 +153,15 @@ fun BuildHuffmanDecTable(weights: List[I64]) -> HuffmanDecTable ! ZstdError {
 			if wt > maxBits {
 				return .Err(.CorruptHuffmanTable("weight exceeds maxBits"))
 			}
-			rankCount[wt] = rankCount[wt] + 1
+			rankCount.Set(wt, rankCount[wt] + 1)
 		}
 		i += 1
 	}
 
-	rankIdx[1] = 0
-	w = 1
+	rankIdx.Set(1, 0)
+	var w: I64 = 1
 	for w <= maxBits {
-		rankIdx[w + 1] = rankIdx[w] + (rankCount[w] << (w - 1))
+		rankIdx.Set(w + 1, rankIdx[w] + (rankCount[w] << (w - 1)))
 		w += 1
 	}
 
@@ -191,7 +185,7 @@ fun BuildHuffmanDecTable(weights: List[I64]) -> HuffmanDecTable ! ZstdError {
 			let nb = maxBits + 1 - wt
 			let span = 1 << (wt - 1)
 			let base = rankIdx[wt]
-			rankIdx[wt] = base + span
+			rankIdx.Set(wt, base + span)
 			var k: I64 = 0
 			for k < span {
 				tableSyms[base + k] = sym as U8

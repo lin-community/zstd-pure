@@ -1,13 +1,32 @@
-/// Decodes the literals section at `data[start..blockEnd]`.
-/// Returns `(literalsBytes, nextPos)`.
+/// Decodes the literals section at `data[start..blockEnd]` into `self.litBuf`.
+/// Validates `regenSize` against both `maxBlockSize` and `maxOutputBytes - outputLen`
+/// before reserving or expanding memory. Returns `nextPos`.
 def FrameDecoderState {
+	fun Reset(var self) {
+		let emptyFse = EmptyFseDecTable()
+		self.hasHuffman = false
+		self.huffman = EmptyHuffmanDecTable()
+		self.hasLl = false
+		self.llTable = emptyFse
+		self.hasOf = false
+		self.ofTable = emptyFse
+		self.hasMl = false
+		self.mlTable = emptyFse
+		self.rep1 = 1
+		self.rep2 = 4
+		self.rep3 = 8
+		self.litBuf.Clear()
+	}
+
 	fun DecodeLiteralsSection(
 		var self,
 		data: List[U8],
 		start: I64,
 		blockEnd: I64,
 		maxBlockSize: I64,
-	) -> struct(List[U8], I64) ! ZstdError {
+		outputLen: I64,
+		maxOutputBytes: I64,
+	) -> I64 ! ZstdError {
 		if start >= blockEnd {
 			return .Err(.UnexpectedEof("literals section header"))
 		}
@@ -39,22 +58,25 @@ def FrameDecoderState {
 			if regenSize > maxBlockSize {
 				return .Err(.CorruptLiterals("literals size ${regenSize} exceeds max block size"))
 			}
+			if regenSize > maxOutputBytes - outputLen {
+				return .Err(.OutputLimitExceeded(outputLen + regenSize, maxOutputBytes))
+			}
 
 			let p = start + headerBytes
-			let lits = List[U8].WithCapacity(regenSize)
+			self.litBuf.Clear()
 			if litType == 0 {
 				if p + regenSize > blockEnd {
 					return .Err(.UnexpectedEof("raw literals payload"))
 				}
-				AppendSlice(lits, data, p, regenSize)
-				return .Ok(.(lits, p + regenSize))
+				AppendSlice(self.litBuf, data, p, regenSize)
+				return .Ok(p + regenSize)
 			} else {
 				if p + 1 > blockEnd {
 					return .Err(.UnexpectedEof("RLE literal byte"))
 				}
 				let val = data[p]
-				AppendRepeated(lits, val, regenSize)
-				return .Ok(.(lits, p + 1))
+				AppendRepeated(self.litBuf, val, regenSize)
+				return .Ok(p + 1)
 			}
 		}
 
@@ -100,6 +122,9 @@ def FrameDecoderState {
 		if regenSize > maxBlockSize {
 			return .Err(.CorruptLiterals("compressed literals regenSize ${regenSize} exceeds max block size"))
 		}
+		if regenSize > maxOutputBytes - outputLen {
+			return .Err(.OutputLimitExceeded(outputLen + regenSize, maxOutputBytes))
+		}
 
 		let payloadStart = start + headerBytes
 		let payloadEnd = payloadStart + compSize
@@ -119,14 +144,15 @@ def FrameDecoderState {
 			}
 		}
 
-		let lits = List[U8].WithCapacity(regenSize)
+		self.litBuf.Clear()
+		self.litBuf.Reserve(regenSize)
 		if fourStreams {
-			_ = try DecodeHuffman4Streams(self.huffman, data, streamStart, payloadEnd, regenSize, lits)
+			_ = try DecodeHuffman4Streams(self.huffman, data, streamStart, payloadEnd, regenSize, self.litBuf)
 		} else {
-			_ = try DecodeHuffmanStream(self.huffman, data, streamStart, payloadEnd, regenSize, lits)
+			_ = try DecodeHuffmanStream(self.huffman, data, streamStart, payloadEnd, regenSize, self.litBuf)
 		}
 
-		.Ok(.(lits, payloadEnd))
+		.Ok(payloadEnd)
 	}
 
 	fun LoadSequenceTables(
@@ -336,12 +362,19 @@ def FrameDecoderState {
 	) -> Bool ! ZstdError {
 		let blockStartOut = output.Len()
 
-		// 1. Literals Section
-		let litRes = try self.DecodeLiteralsSection(data, blockStart, blockEnd, maxBlockSize)
-		let literals = litRes.0
+		// 1. Literals Section (bounds-checked before allocation, reused in `self.litBuf`)
+		let seqStart = try self.DecodeLiteralsSection(
+			data,
+			blockStart,
+			blockEnd,
+			maxBlockSize,
+			blockStartOut,
+			maxOutputBytes,
+		)
+		let literals = self.litBuf
 
 		// 2. Sequences Section Header
-		let countRes = try DecodeSequenceCount(data, litRes.1, blockEnd)
+		let countRes = try DecodeSequenceCount(data, seqStart, blockEnd)
 		let numSeq = countRes.0
 		var p = countRes.1
 
@@ -412,12 +445,16 @@ pub fun DecompressWithLimit(data: List[U8], maxOutputBytes: I64) -> List[U8] ! Z
 		return .Err(.OutputLimitExceeded(0, maxOutputBytes))
 	}
 
-	let initCap = if data.Len() < 32768 {
+	var initCap = if data.Len() < 32768 {
 		data.Len() * 2
 	} else {
 		65536
 	}
+	if initCap > maxOutputBytes {
+		initCap = maxOutputBytes
+	}
 	let output = List[U8].WithCapacity(initCap)
+	var state = NewFrameDecoderState()
 	var pos: I64 = 0
 
 	for pos < data.Len() {
@@ -433,9 +470,6 @@ pub fun DecompressWithLimit(data: List[U8], maxOutputBytes: I64) -> List[U8] ! Z
 				if info.dictionaryId != 0 as U32 {
 					return .Err(.UnsupportedDictionary(info.dictionaryId))
 				}
-				if info.windowSize > MAX_WINDOW_SIZE {
-					return .Err(.WindowSizeTooLarge(info.windowSize))
-				}
 				if info.hasContentSize && info.contentSize > maxOutputBytes - output.Len() {
 					let got = if info.contentSize > 9223372036854775807 - output.Len() {
 						9223372036854775807
@@ -444,6 +478,9 @@ pub fun DecompressWithLimit(data: List[U8], maxOutputBytes: I64) -> List[U8] ! Z
 					}
 					return .Err(.OutputLimitExceeded(got, maxOutputBytes))
 				}
+				if info.windowSize > MAX_WINDOW_SIZE {
+					return .Err(.WindowSizeTooLarge(info.windowSize))
+				}
 
 				let frameStartOut = output.Len()
 				let maxBlockSize = if info.windowSize < MAX_BLOCK_SIZE {
@@ -451,7 +488,7 @@ pub fun DecompressWithLimit(data: List[U8], maxOutputBytes: I64) -> List[U8] ! Z
 				} else {
 					MAX_BLOCK_SIZE
 				}
-				var state = NewFrameDecoderState()
+				state.Reset()
 				pos += info.headerSize
 
 				var lastBlock = false
@@ -537,6 +574,12 @@ pub fun DecompressWithLimit(data: List[U8], maxOutputBytes: I64) -> List[U8] ! Z
 	}
 
 	.Ok(output)
+}
+
+/// Decompresses an RFC 8878 Zstandard stream with a strict upper bound of `maxOutputBytes`
+/// uncompressed bytes, failing closed before allocating unbounded output memory.
+pub fun DecompressBounded(data: List[U8], maxOutputBytes: I64) -> List[U8] ! ZstdError {
+	DecompressWithLimit(data, maxOutputBytes)
 }
 
 /// Decompresses an RFC 8878 Zstandard stream using the default output limit (128 MiB).

@@ -1,4 +1,4 @@
-# Lin Programming Language — LLM Reference (lin 0.21.0)
+# Lin Programming Language — LLM Reference (lin 0.22.0-rc.1)
 
 > Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
 
@@ -13,7 +13,7 @@
 - **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
 - **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
 
-## Module `src`
+## Module `zstd_pure`
 RFC 8878 Zstandard pure-Lin compressor with LZ77 hash-chain matching,
 - `pub fun CompressWithOptions(data: List[U8], opts: CompressOptions) -> List[U8]` — Compresses `data` into an RFC 8878 Zstandard frame using the specified `opts`.
 - `pub fun Compress(data: List[U8]) -> List[U8]` — Compresses `data` into an RFC 8878 Zstandard frame using the default level (`3`) and XXH64 checksum enabled.
@@ -29,6 +29,7 @@ RFC 8878 Zstandard pure-Lin compressor with LZ77 hash-chain matching,
 - `pub fun Decompressor.Decompress(self, data: List[U8]) -> Result[List[U8],ZstdError]` — Decompresses `data` enforcing `self.maxOutputBytes`.
 - `pub fun InspectFrame(data: List[U8]) -> Result[FrameInfo,ZstdError]` — Inspects the first frame header in `data` without decompressing the payload.
 - `pub fun DecompressWithLimit(data: List[U8], maxOutputBytes: I64) -> Result[List[U8],ZstdError]` — Decompresses an RFC 8878 Zstandard stream (including concatenated and skippable frames)
+- `pub fun DecompressBounded(data: List[U8], maxOutputBytes: I64) -> Result[List[U8],ZstdError]` — Decompresses an RFC 8878 Zstandard stream with a strict upper bound of `maxOutputBytes`
 - `pub fun Decompress(data: List[U8]) -> Result[List[U8],ZstdError]` — Decompresses an RFC 8878 Zstandard stream using the default output limit (128 MiB).
 - `pub fun DecompressString(data: List[U8]) -> Result[String,ZstdError]` — Decompresses an RFC 8878 Zstandard stream and returns the decoded bytes as a `String`.
 - `pub struct StreamDecoder { /* private fields */ }` — Reusable, incremental RFC 8878 Zstandard stream decoder.
@@ -36,7 +37,7 @@ RFC 8878 Zstandard pure-Lin compressor with LZ77 hash-chain matching,
 - `pub fun NewDefaultStreamDecoder() -> StreamDecoder` — Creates a reusable streaming decoder using `DEFAULT_MAX_OUTPUT_BYTES` (128 MiB).
 - `pub fun StreamDecoder.IsFrameActive(self) -> Bool` — Returns `true` while a standard frame is partially decoded.
 - `pub fun StreamDecoder.PendingOutputLen(self) -> I64` — Number of decoded bytes currently available via `TakeOutput`.
-- `pub fun StreamDecoder.Reset(var self)` — Resets all buffering and frame state while keeping `maxOutputBytes`.
+- `pub fun StreamDecoder.Reset(var self)` — Resets all buffering and frame state while keeping `maxOutputBytes` and reusing buffers.
 - `pub fun StreamDecoder.TakeOutput(var self) -> List[U8]` — Returns newly decoded bytes since the last `TakeOutput`, without clearing internal frame state.
 - `pub fun StreamDecoder.Feed(var self, chunk: List[U8]) -> Result[Unit,ZstdError]` — Feeds another input chunk, decoding all complete blocks/frames available so far.
 - `pub fun StreamDecoder.Finish(var self) -> Result[Unit,ZstdError]` — Signals end-of-stream and validates that it is non-empty and not truncated.

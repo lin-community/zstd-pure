@@ -49,13 +49,7 @@ def Compressor {
 	}
 
 	fun ResetHashTables(var self, hashSize: I64, prevSize: I64) {
-		if self.head.Len() != hashSize {
-			self.head = List[I64].WithCapacity(hashSize)
-		}
 		FillI64MinusOne(self.head, hashSize)
-		if self.prev.Len() != prevSize {
-			self.prev = List[I64].WithCapacity(prevSize)
-		}
 		FillI64MinusOne(self.prev, prevSize)
 	}
 
@@ -276,7 +270,7 @@ pub struct Decompressor {
 def Decompressor {
 	/// Creates a reusable `Decompressor` with default limit (`128 MiB`).
 	pub fun New() -> Decompressor {
-		Decompressor{ maxOutputBytes: 134_217_728 }
+		Decompressor{ maxOutputBytes: DEFAULT_MAX_OUTPUT_BYTES }
 	}
 
 	/// Creates a reusable `Decompressor` with an explicit `maxOutputBytes` cap.
