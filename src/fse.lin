@@ -7,7 +7,7 @@ import std.sync
 // ============================================================================
 
 struct ForwardBitReader {
-	data: List[U8]
+	data: Slice[U8]
 	start: I64
 	end: I64
 	bitPos: I64
@@ -15,7 +15,7 @@ struct ForwardBitReader {
 }
 
 def ForwardBitReader {
-	fun New(data: List[U8], start: I64, end: I64) -> ForwardBitReader {
+	fun New(data: Slice[U8], start: I64, end: I64) -> ForwardBitReader {
 		ForwardBitReader{
 			data: data
 			start: start
@@ -79,7 +79,7 @@ def ForwardBitReader {
 // ============================================================================
 
 struct BackwardBitReader {
-	data: List[U8]
+	data: Slice[U8]
 	start: I64
 	nextByte: I64
 	bitBuf: U64
@@ -87,7 +87,7 @@ struct BackwardBitReader {
 }
 
 def BackwardBitReader {
-	fun New(data: List[U8], start: I64, end: I64) -> BackwardBitReader ! ZstdError {
+	fun New(data: Slice[U8], start: I64, end: I64) -> BackwardBitReader ! ZstdError {
 		if end <= start {
 			return .Err(.UnexpectedEof("empty backward bitstream"))
 		}
@@ -201,6 +201,7 @@ def BackwardBitWriter {
 		BackwardBitWriter{ out: buf; bitBuf: 0 as U64; bufBits: 0 }
 	}
 
+	@Inline
 	fun WriteBits(var self, val: I64, n: I64) {
 		if n <= 0 {
 			return
@@ -209,15 +210,24 @@ def BackwardBitWriter {
 		let masked = (val as U64) & mask
 		self.bitBuf = self.bitBuf | (masked << (self.bufBits as U64))
 		self.bufBits += n
-		for self.bufBits >= 8 {
-			self.out.Push((self.bitBuf & (0xFF as U64)) as U8)
-			self.bitBuf = self.bitBuf >> (8 as U64)
-			self.bufBits -= 8
+		if self.bufBits >= 32 {
+			let w = self.bitBuf
+			self.out.Push((w & 0xFFu64) as U8)
+			self.out.Push(((w >> 8u64) & 0xFFu64) as U8)
+			self.out.Push(((w >> 16u64) & 0xFFu64) as U8)
+			self.out.Push(((w >> 24u64) & 0xFFu64) as U8)
+			self.bitBuf = w >> 32u64
+			self.bufBits -= 32
 		}
 	}
 
 	fun Finish(var self) -> List[U8] {
 		self.WriteBits(1, 1)
+		for self.bufBits >= 8 {
+			self.out.Push((self.bitBuf & 0xFFu64) as U8)
+			self.bitBuf = self.bitBuf >> 8u64
+			self.bufBits -= 8
+		}
 		if self.bufBits > 0 {
 			self.out.Push((self.bitBuf & (0xFF as U64)) as U8)
 			self.bitBuf = 0 as U64
@@ -225,6 +235,211 @@ def BackwardBitWriter {
 		}
 		self.out
 	}
+}
+
+// ============================================================================
+// Forward Bitstream Writer & Dynamic FSE Distribution Normalization / Encoding
+// ============================================================================
+
+struct ForwardBitWriter {
+	out: List[U8]
+	bitBuf: U64
+	bufBits: I64
+}
+
+def ForwardBitWriter {
+	fun New(out: List[U8]) -> ForwardBitWriter {
+		ForwardBitWriter{ out: out; bitBuf: 0 as U64; bufBits: 0 }
+	}
+
+	@Inline
+	fun WriteBits(var self, val: I64, n: I64) {
+		if n <= 0 {
+			return
+		}
+		let mask = ((1 as U64) << (n as U64)) - 1 as U64
+		self.bitBuf = self.bitBuf | (((val as U64) & mask) << (self.bufBits as U64))
+		self.bufBits += n
+		for self.bufBits >= 8 {
+			self.out.Push((self.bitBuf & 0xFFu64) as U8)
+			self.bitBuf = self.bitBuf >> 8u64
+			self.bufBits -= 8
+		}
+	}
+
+	fun Finish(var self) {
+		if self.bufBits > 0 {
+			self.out.Push((self.bitBuf & 0xFFu64) as U8)
+			self.bitBuf = 0 as U64
+			self.bufBits = 0
+		}
+	}
+}
+
+/// Normalizes raw symbol frequencies `counts[0..=maxSym]` (with sum `total > 0`) into
+/// RFC 8878 FSE normalized probabilities summing to `1 << tableLog` in `norm`.
+/// Returns `true` on success; `false` if distribution cannot fit cleanly.
+fun NormalizeFseCounts(counts: Slice[I64], maxSym: I64, total: I64, tableLog: I64, norm: List[I64]) -> Bool {
+	if total <= 0 || tableLog < 5 || tableLog > 9 || maxSym < 0 || maxSym >= 64 {
+		return false
+	}
+	let tableSize = 1 << tableLog
+	norm.Clear()
+	var s: I64 = 0
+	var distinct: I64 = 0
+	for s <= maxSym {
+		norm.Push(0)
+		if counts[s] > 0 {
+			distinct += 1
+		}
+		s += 1
+	}
+	if distinct < 2 || distinct > tableSize {
+		return false
+	}
+
+	var sum: I64 = 0
+	var largestSym: I64 = -1
+	var largestCount: I64 = -1
+	s = 0
+	for s <= maxSym {
+		let c = counts[s]
+		if c > 0 {
+			if c > largestCount {
+				largestCount = c
+				largestSym = s
+			}
+			// Round to nearest proportional slot; tiny frequencies get -1 (prob < 1)
+			let scaled = (c * tableSize + (total >> 1)) / total
+			if scaled <= 0 {
+				norm[s] = -1
+				sum += 1
+			} else {
+				norm[s] = scaled
+				sum += scaled
+			}
+		}
+		s += 1
+	}
+
+	if largestSym < 0 {
+		return false
+	}
+
+	// Adjust sum to exactly tableSize
+	if sum < tableSize {
+		let deficit = tableSize - sum
+		if norm[largestSym] == -1 {
+			norm[largestSym] = 1 + deficit
+		} else {
+			norm[largestSym] = norm[largestSym] + deficit
+		}
+		sum = tableSize
+	} else if sum > tableSize {
+		var excess = sum - tableSize
+		// First trim from largestSym while keeping norm[largestSym] >= 1
+		if norm[largestSym] > 1 {
+			let canTake = norm[largestSym] - 1
+			let take = if excess < canTake { excess } else { canTake }
+			norm[largestSym] = norm[largestSym] - take
+			excess -= take
+		}
+		// Trim remaining excess from symbols with norm > 1 (or convert norm==1 to -1? No, -1 still consumes 1 slot!)
+		var guard: I64 = 0
+		for excess > 0 && guard < 16 {
+			var changed = false
+			s = 0
+			for s <= maxSym && excess > 0 {
+				if norm[s] > 1 {
+					norm[s] = norm[s] - 1
+					excess -= 1
+					changed = true
+				}
+				s += 1
+			}
+			if !changed {
+				return false
+			}
+			guard += 1
+		}
+		if excess != 0 {
+			return false
+		}
+	}
+
+	// Final sanity verification
+	var checkSum: I64 = 0
+	s = 0
+	for s <= maxSym {
+		let p = norm[s]
+		if p == -1 {
+			checkSum += 1
+		} else if p > 0 {
+			checkSum += p
+		}
+		s += 1
+	}
+	checkSum == tableSize
+}
+
+/// Encodes an RFC 8878 §4.1.1 FSE distribution header for `norm[0..=maxSym]` into `out`.
+/// Exact bit-level inverse of `DecodeFseTable`.
+fun EncodeFseHeader(norm: Slice[I64], maxSym: I64, accuracyLog: I64, out: List[U8]) {
+	var fw = ForwardBitWriter.New(out)
+	fw.WriteBits(accuracyLog - 5, 4)
+
+	var remaining = (1 << accuracyLog) + 1
+	var threshold = 1 << accuracyLog
+	var nbBits = accuracyLog + 1
+	var symbol: I64 = 0
+	var previousIsZero = false
+
+	for remaining > 1 && symbol <= maxSym {
+		if previousIsZero {
+			var zeros: I64 = 0
+			for symbol + zeros <= maxSym && norm[symbol + zeros] == 0 {
+				zeros += 1
+			}
+			var remZ = zeros
+			for remZ >= 3 {
+				fw.WriteBits(3, 2)
+				remZ -= 3
+			}
+			fw.WriteBits(remZ, 2)
+			symbol += zeros
+			if symbol > maxSym {
+				break
+			}
+		}
+
+		let prob = norm[symbol]
+		let value = prob + 1
+		let maxVal = 2 * threshold - 1 - remaining
+		let lowBits = nbBits - 1
+
+		if value < maxVal {
+			fw.WriteBits(value, lowBits)
+		} else if value < threshold {
+			fw.WriteBits(value, nbBits)
+		} else {
+			fw.WriteBits(value + maxVal, nbBits)
+		}
+
+		if prob == -1 {
+			remaining -= 1
+		} else {
+			remaining -= prob
+		}
+		symbol += 1
+		previousIsZero = prob == 0
+
+		for remaining < threshold {
+			nbBits -= 1
+			threshold = threshold >> 1
+		}
+	}
+
+	fw.Finish()
 }
 
 // ============================================================================
@@ -344,7 +559,7 @@ fun BuildFseDecTable(norm: Slice[I64], accuracyLog: I64) -> FseDecTable ! ZstdEr
 /// Decodes a compressed FSE distribution header from `data[start..end]`.
 /// Returns `(FseDecTable, bytesConsumed)`.
 fun DecodeFseTable(
-	data: List[U8],
+	data: Slice[U8],
 	start: I64,
 	end: I64,
 	maxSymbol: I64,

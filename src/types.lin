@@ -2,6 +2,7 @@
 
 import core.bits as bits
 import core.cpu as cpu
+import core.mem as mem
 import core.simd as simd
 
 @NoGC
@@ -296,6 +297,88 @@ fun HexU32(v: U32) -> String {
 		shift -= 4
 	}
 	sb.Build()
+}
+
+@When(BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64 || BuildTarget.ARCH == .Wasm32) {
+	@NoGC
+	@Unsafe
+	@Inline
+	fun ZstdReadU32LEPtr(p: *U8) -> U32 {
+		(p as *U32)[0]
+	}
+
+	@NoGC
+	@Unsafe
+	@Inline
+	fun ZstdReadU64LEPtr(p: *U8) -> U64 {
+		(p as *U64)[0]
+	}
+
+	@NoGC
+	@Unsafe
+	@Inline
+	fun ZstdWriteU64Ptr(p: *U8, v: U64) {
+		(p as *U64)[0] = v
+	}
+}
+
+@When(BuildTarget.ARCH != .X86_64 && BuildTarget.ARCH != .AArch64 && BuildTarget.ARCH != .Wasm32) {
+	@NoGC
+	@Unsafe
+	@Inline
+	fun ZstdReadU32LEPtr(p: *U8) -> U32 {
+		(p[0] as U32) | ((p[1] as U32) << 8u32) | ((p[2] as U32) << 16u32) | ((p[3] as U32) << 24u32)
+	}
+
+	@NoGC
+	@Unsafe
+	@Inline
+	fun ZstdReadU64LEPtr(p: *U8) -> U64 {
+		let lo = ZstdReadU32LEPtr(p) as U64
+		let hi = ZstdReadU32LEPtr(p + 4) as U64
+		lo | (hi << 32u64)
+	}
+
+	@NoGC
+	@Unsafe
+	@Inline
+	fun ZstdWriteU64Ptr(p: *U8, v: U64) {
+		mem.WriteUnaligned[U64](p as *U64, v)
+	}
+}
+
+@NoGC
+fun ReadLeU16Slice(buf: Slice[U8], off: I64) -> I64 {
+	(buf[off] as I64) | ((buf[off + 1] as I64) << 8)
+}
+
+@NoGC
+fun ReadLeU24Slice(buf: Slice[U8], off: I64) -> I64 {
+	(buf[off] as I64) | ((buf[off + 1] as I64) << 8) | ((buf[off + 2] as I64) << 16)
+}
+
+@NoGC
+fun ReadLeU32Slice(buf: Slice[U8], off: I64) -> U32 {
+	let b0 = buf[off] as U32
+	let b1 = buf[off + 1] as U32
+	let b2 = buf[off + 2] as U32
+	let b3 = buf[off + 3] as U32
+	b0 | (b1 << (8 as U32)) | (b2 << (16 as U32)) | (b3 << (24 as U32))
+}
+
+@NoGC
+fun ReadLeU64Slice(buf: Slice[U8], off: I64) -> U64 {
+	let lo = ReadLeU32Slice(buf, off) as U64
+	let hi = ReadLeU32Slice(buf, off + 4) as U64
+	lo | (hi << (32 as U64))
+}
+
+fun AppendSliceBytes(dst: List[U8], src: Slice[U8], start: I64, count: I64) {
+	if count <= 0 {
+		return
+	}
+	dst.Reserve(count)
+	dst.AppendSlice(src[start..start + count])
 }
 
 @NoGC

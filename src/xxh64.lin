@@ -28,23 +28,23 @@ fun XxhMergeRound64(acc: U64, val: U64) -> U64 {
 	(acc ^ v) * XXH_PRIME64_1 + XXH_PRIME64_4
 }
 
-@When(BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64) {
+@When(BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64 || BuildTarget.ARCH == .Wasm32) {
 	@NoGC
 	@Inline
 	fun XxhReadU32LEPtr(p: *U8, off: I64) -> U32 {
-		// SAFETY: caller guarantees p covers off..off+4 on little-endian x86_64/aarch64.
-		unsafe mem.ReadUnaligned[U32]((p + off) as *U32)
+		// SAFETY: caller guarantees p covers off..off+4 on little-endian x86_64/aarch64/wasm32.
+		unsafe ((p + off) as *U32)[0]
 	}
 
 	@NoGC
 	@Inline
 	fun XxhReadU64LEPtr(p: *U8, off: I64) -> U64 {
-		// SAFETY: caller guarantees p covers off..off+8 on little-endian x86_64/aarch64.
-		unsafe mem.ReadUnaligned[U64]((p + off) as *U64)
+		// SAFETY: caller guarantees p covers off..off+8 on little-endian x86_64/aarch64/wasm32.
+		unsafe ((p + off) as *U64)[0]
 	}
 }
 
-@When(BuildTarget.ARCH != .X86_64 && BuildTarget.ARCH != .AArch64) {
+@When(BuildTarget.ARCH != .X86_64 && BuildTarget.ARCH != .AArch64 && BuildTarget.ARCH != .Wasm32) {
 	@NoGC
 	@Inline
 	fun XxhReadU32LEPtr(p: *U8, off: I64) -> U32 {
@@ -128,8 +128,8 @@ fun Xxh64Kernel(p: *U8, len: I64, seed: U64) -> U64 {
 	}
 }
 
-/// Computes the 64-bit XXH64 digest over `data[start..endExclusive]` with the given `seed`.
-pub fun Xxh64RangeWithSeed(data: List[U8], start: I64, endExclusive: I64, seed: U64) -> U64 {
+/// Computes the 64-bit XXH64 digest over a read-only `Slice[U8]` with `seed`.
+fun Xxh64SliceRangeWithSeed(data: Slice[U8], start: I64, endExclusive: I64, seed: U64) -> U64 {
 	let s = if start < 0 { 0 } else { start }
 	let e = if endExclusive > data.Len() {
 		data.Len()
@@ -146,13 +146,21 @@ pub fun Xxh64RangeWithSeed(data: List[U8], start: I64, endExclusive: I64, seed: 
 		h64 = h64 ^ (h64 >> (32 as U64))
 		return h64
 	}
-	let sl = data.AsSlice()
-	fixed (sl) {
-		// SAFETY: sl is pinned by fixed and s..e is clamped to 0..data.Len().
+	fixed (data) {
+		// SAFETY: data is pinned by fixed and s..e is clamped to 0..data.Len().
 		unsafe {
-			Xxh64Kernel(sl.AsPtr() + s, len, seed)
+			Xxh64Kernel(data.AsPtr() + s, len, seed)
 		}
 	}
+}
+
+fun ContentChecksumSlice(data: Slice[U8]) -> U32 {
+	(Xxh64SliceRangeWithSeed(data, 0, data.Len(), 0 as U64) & (0xFFFFFFFF as U64)) as U32
+}
+
+/// Computes the 64-bit XXH64 digest over `data[start..endExclusive]` with the given `seed`.
+pub fun Xxh64RangeWithSeed(data: List[U8], start: I64, endExclusive: I64, seed: U64) -> U64 {
+	Xxh64SliceRangeWithSeed(data.AsSlice(), start, endExclusive, seed)
 }
 
 /// Computes the 64-bit XXH64 digest over `data` with the given `seed`.

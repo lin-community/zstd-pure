@@ -10,7 +10,7 @@ struct HuffmanDecTable {
 
 /// Decodes a Huffman table description from `data[start..end]`.
 /// Returns `(HuffmanDecTable, bytesConsumed)`.
-fun DecodeHuffmanTable(data: List[U8], start: I64, end: I64) -> struct(HuffmanDecTable, I64) ! ZstdError {
+fun DecodeHuffmanTable(data: Slice[U8], start: I64, end: I64) -> struct(HuffmanDecTable, I64) ! ZstdError {
 	if start >= end {
 		return .Err(.UnexpectedEof("Huffman header byte"))
 	}
@@ -199,36 +199,148 @@ fun BuildHuffmanDecTable(weights: List[I64]) -> HuffmanDecTable ! ZstdError {
 	.Ok(HuffmanDecTable{ maxBits: maxBits; symbols: tableSyms; numBits: tableBits })
 }
 
+/// `@NoGC` pinned-pointer backward Huffman stream decoder writing `expectedLen` bytes into `outPtr[outStart..outStart+expectedLen]`.
+/// Returns `0` on success, `-1` on invalid/truncated bitstream, `-2` on output overflow/underflow.
+@NoGC
+@Unsafe
+fun DecodeHuffmanStreamFastKernel(
+	dataPtr: *U8,
+	start: I64,
+	end: I64,
+	maxBits: I64,
+	symPtr: *U8,
+	nbPtr: *I64,
+	outPtr: *U8,
+	outStart: I64,
+	expectedLen: I64,
+) -> I64 {
+	if end <= start {
+		return -1
+	}
+	let lastByte = dataPtr[end - 1] as I64
+	if lastByte == 0 {
+		return -1
+	}
+	let topBit = HighBit(lastByte)
+	var nextByte = end - 1
+	var bitBuf: U64 = (lastByte & (1 << topBit) - 1) as U64
+	var bufBits: I64 = topBit
+	let maxMask: U64 = ((1 as U64) << (maxBits as U64)) - 1u64
+	var produced: I64 = 0
+
+	// Initial refill
+	for bufBits <= 48 && nextByte > start {
+		nextByte -= 1
+		bitBuf = (bitBuf << 8u64) | (dataPtr[nextByte] as U64)
+		bufBits += 8
+	}
+
+	// Fast interior loop: while nextByte >= start + 4 we can refill 4 bytes at once and never need zero-padding!
+	for nextByte >= start + 4 && produced < expectedLen {
+		if bufBits < 32 {
+			// Load 4 bytes backward (big-endian order into bitBuf)
+			let b0 = dataPtr[nextByte - 1] as U64
+			let b1 = dataPtr[nextByte - 2] as U64
+			let b2 = dataPtr[nextByte - 3] as U64
+			let b3 = dataPtr[nextByte - 4] as U64
+			let w = (b0 << 24u64) | (b1 << 16u64) | (b2 << 8u64) | b3
+			bitBuf = (bitBuf << 32u64) | w
+			nextByte -= 4
+			bufBits += 32
+		}
+		let idx = ((bitBuf >> ((bufBits - maxBits) as U64)) & maxMask) as I64
+		let nb = nbPtr[idx]
+		if nb <= 0 {
+			return -1
+		}
+		bufBits -= nb
+		outPtr[outStart + produced] = symPtr[idx]
+		produced += 1
+	}
+
+	// Tail loop (last < 4 bytes of stream)
+	for bufBits > 0 || nextByte > start {
+		if produced >= expectedLen {
+			return -2
+		}
+		if bufBits < maxBits && nextByte > start {
+			for bufBits <= 48 && nextByte > start {
+				nextByte -= 1
+				bitBuf = (bitBuf << 8u64) | (dataPtr[nextByte] as U64)
+				bufBits += 8
+			}
+		}
+		let idx = if bufBits >= maxBits {
+			((bitBuf >> ((bufBits - maxBits) as U64)) & maxMask) as I64
+		} else {
+			let m = ((1 as U64) << (bufBits as U64)) - 1u64
+			((bitBuf & m) << ((maxBits - bufBits) as U64)) as I64
+		}
+		let nb = nbPtr[idx]
+		if nb <= 0 || nb > bufBits {
+			return -1
+		}
+		bufBits -= nb
+		outPtr[outStart + produced] = symPtr[idx]
+		produced += 1
+	}
+
+	if produced != expectedLen {
+		return -2
+	}
+	0
+}
+
 /// Decodes a single Huffman backward bitstream into `out`, expecting exactly `expectedLen` bytes.
 fun DecodeHuffmanStream(
 	table: HuffmanDecTable,
-	data: List[U8],
+	data: Slice[U8],
 	start: I64,
 	end: I64,
 	expectedLen: I64,
 	out: List[U8],
 ) -> Bool ! ZstdError {
-	var br = try BackwardBitReader.New(data, start, end)
-	let maxBits = table.maxBits
-	var produced: I64 = 0
-
-	for br.BitsRemaining() > 0 {
-		if produced >= expectedLen {
-			return .Err(.CorruptLiterals("Huffman stream exceeded expected regenerated size"))
-		}
-		let idx = br.PeekBitsZeroPadded(maxBits)
-		let nb = table.numBits[idx]
-		if nb <= 0 || nb > br.BitsRemaining() {
-			return .Err(.CorruptLiterals("Huffman bitstream truncated or invalid code"))
-		}
-		// PeekBitsZeroPadded already refilled to >= maxBits (or loaded all remaining bits), so decrement directly
-		br.bufBits -= nb
-		out.Push(table.symbols[idx])
-		produced += 1
+	if end <= start {
+		return .Err(.UnexpectedEof("empty backward bitstream"))
 	}
-
-	if produced != expectedLen {
-		return .Err(.CorruptLiterals("Huffman stream produced ${produced} bytes, expected ${expectedLen}"))
+	let lastByte = data[end - 1] as I64
+	if lastByte == 0 {
+		return .Err(.CorruptSequences("backward bitstream missing sentinel bit"))
+	}
+	if expectedLen < 0 {
+		return .Err(.CorruptLiterals("negative expected Huffman length"))
+	}
+	let outStart = out.Len()
+	if expectedLen > 0 {
+		out.Reserve(expectedLen)
+		// SAFETY: Reserve(expectedLen) guarantees capacity; kernel writes every byte in outStart..outStart+expectedLen.
+		unsafe out.SetLen(outStart + expectedLen)
+	}
+	var status: I64 = 0
+	let syms = table.symbols
+	let nbs = table.numBits
+	fixed (data, syms, nbs, out) {
+		// SAFETY: all lists are pinned by fixed; kernel enforces strict bounds within start..end and outStart..outStart+expectedLen.
+		unsafe {
+			status = DecodeHuffmanStreamFastKernel(
+				data.AsPtr(),
+				start,
+				end,
+				table.maxBits,
+				syms.AsPtr(),
+				nbs.AsPtr(),
+				out.AsPtr(),
+				outStart,
+				expectedLen,
+			)
+		}
+	}
+	if status != 0 {
+		unsafe out.SetLen(outStart)
+		if status == -2 {
+			return .Err(.CorruptLiterals("Huffman stream regenerated size mismatch"))
+		}
+		return .Err(.CorruptLiterals("Huffman bitstream truncated or invalid code"))
 	}
 	.Ok(true)
 }
@@ -236,7 +348,7 @@ fun DecodeHuffmanStream(
 /// Decodes a 4-stream Huffman literals payload (including the 6-byte jump table) into `out`.
 fun DecodeHuffman4Streams(
 	table: HuffmanDecTable,
-	data: List[U8],
+	data: Slice[U8],
 	start: I64,
 	end: I64,
 	regenSize: I64,
@@ -245,9 +357,9 @@ fun DecodeHuffman4Streams(
 	if start + 6 > end {
 		return .Err(.UnexpectedEof("4-stream Huffman jump table"))
 	}
-	let s1Size = ReadLeU16(data, start)
-	let s2Size = ReadLeU16(data, start + 2)
-	let s3Size = ReadLeU16(data, start + 4)
+	let s1Size = ReadLeU16Slice(data, start)
+	let s2Size = ReadLeU16Slice(data, start + 2)
+	let s3Size = ReadLeU16Slice(data, start + 4)
 
 	let p1 = start + 6
 	let p2 = p1 + s1Size

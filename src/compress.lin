@@ -2,6 +2,7 @@
 //! RLE/Raw/Compressed blocks, Huffman literals, Predefined/RLE FSE sequences, and XXH64 checksum.
 
 const COMP_MAX_HASH_BITS: I64 = 15
+const COMP_LARGE_HASH_BITS: I64 = 16
 const COMP_MAX_HASH_SIZE: I64 = 32768
 const COMP_SKIP_STRENGTH: I64 = 6
 const COMP_MAX_SKIP_STEP: I64 = 64
@@ -65,6 +66,77 @@ fun WriteCompressedLiteralsHeader(out: List[U8], regenSize: I64, compSize: I64, 
 		out.Push(((v >> (20 as U64)) & (0xFF as U64)) as U8)
 		out.Push(((v >> (28 as U64)) & (0xFF as U64)) as U8)
 	}
+}
+
+@NoGC
+@Unsafe
+@Inline
+fun MatchLenPtr(p: *U8, a: I64, b: I64, limit: I64) -> I64 {
+	let maxLen = limit - b
+	var len: I64 = 0
+	for len + 8 <= maxLen {
+		let va = ZstdReadU64LEPtr(p + a + len)
+		let vb = ZstdReadU64LEPtr(p + b + len)
+		if va != vb {
+			return len + (bits.TrailingZeros64(va ^ vb) >> 3)
+		}
+		len += 8
+	}
+	for len < maxLen && p[a + len] == p[b + len] {
+		len += 1
+	}
+	len
+}
+
+@NoGC
+fun IsAllSameByteSlice(data: Slice[U8], start: I64, end: I64) -> Bool {
+	let count = end - start
+	if count < 2 {
+		return false
+	}
+	let first = data[start]
+	if count >= 16 && start >= 0 && end <= data.Len() && (HasSimd32() || HasSimd16()) {
+		let use32 = HasSimd32()
+		var i = start
+		fixed (data) {
+			unsafe {
+				let p = data.AsPtr()
+				if use32 {
+					let needle32 = simd.U8x32.Splat(first)
+					for i + 32 <= end {
+						let chunk = simd.U8x32.Load(p + i)
+						if chunk.EqMask(needle32) != 0xFFFFFFFFu32 {
+							return false
+						}
+						i += 32
+					}
+				}
+				let needle16 = simd.U8x16.Splat(first)
+				for i + 16 <= end {
+					let chunk = simd.U8x16.Load(p + i)
+					if chunk.EqMask(needle16) != 0xFFFFu32 {
+						return false
+					}
+					i += 16
+				}
+				for i < end {
+					if p[i] != first {
+						return false
+					}
+					i += 1
+				}
+				return true
+			}
+		}
+	}
+	var i = start + 1
+	for i < end {
+		if data[i] != first {
+			return false
+		}
+		i += 1
+	}
+	true
 }
 
 fun Hash4(data: List[U8], pos: I64, hashBits: I64, hashMask: I64) -> I64 {
@@ -202,6 +274,122 @@ struct EncodedSeq {
 	ofExBits: I64
 }
 
+/// Estimates compressed sequence-stream bits for a symbol distribution `counts[0..=maxSym]`
+/// under an FSE normalized distribution `norm` with `accuracyLog`.
+fun EstimateFseBits(counts: Slice[I64], norm: Slice[I64], maxSym: I64, accuracyLog: I64) -> I64 {
+	var totalBits: I64 = 0
+	var s: I64 = 0
+	for s <= maxSym {
+		let c = counts[s]
+		if c > 0 {
+			let p = norm[s]
+			let slot = if p == -1 {
+				1
+			} else if p > 0 {
+				p
+			} else {
+				1
+			}
+			// Approximate bit cost per symbol = accuracyLog - log2(slot) (scaled * 256 for precision? integer is accurate enough)
+			let bitsPerSym = accuracyLog - HighBit(slot)
+			totalBits += c * bitsPerSym
+		}
+		s += 1
+	}
+	totalBits
+}
+
+struct ChosenSeqFse {
+	mode: I64 // 0 = Predefined, 1 = RLE, 2 = FSE_Compressed
+	rleSym: I64
+	enc: FseEncTable
+	hdrBytes: List[U8]
+}
+
+fun ChooseSequenceFse(
+	counts: Slice[I64],
+	numSeq: I64,
+	maxSym: I64,
+	maxLog: I64,
+	isRle: Bool,
+	rleSym: I64,
+	predNorm: Slice[I64],
+	predLog: I64,
+	predEnc: FseEncTable,
+) -> ChosenSeqFse {
+	if isRle {
+		return ChosenSeqFse{
+			mode: 1
+			rleSym: rleSym
+			enc: predEnc
+			hdrBytes: []
+		}
+	}
+	// Only build custom FSE tables when enough sequences exist to amortize header + table build cost.
+	if numSeq < 64 {
+		return ChosenSeqFse{
+			mode: 0
+			rleSym: 0
+			enc: predEnc
+			hdrBytes: []
+		}
+	}
+	var actualMax: I64 = 0
+	var s: I64 = 0
+	for s <= maxSym {
+		if counts[s] > 0 {
+			actualMax = s
+		}
+		s += 1
+	}
+	// Predefined OF table only covers symbols 0..28; if actualMax exceeds predNorm.Len()-1, custom FSE is required.
+	let mustCustom = actualMax >= predNorm.Len()
+	var tableLog: I64 = if numSeq >= 512 { 7 } else { 6 }
+	if tableLog > maxLog {
+		tableLog = maxLog
+	}
+	let norm = List[I64].WithCapacity(actualMax + 1)
+	if !NormalizeFseCounts(counts, actualMax, numSeq, tableLog, norm) {
+		return ChosenSeqFse{
+			mode: 0
+			rleSym: 0
+			enc: predEnc
+			hdrBytes: []
+		}
+	}
+	let hdrBytes = List[U8].WithCapacity(32)
+	EncodeFseHeader(norm.AsSlice(), actualMax, tableLog, hdrBytes)
+	if !mustCustom {
+		let predBits = EstimateFseBits(counts, predNorm, actualMax, predLog)
+		let custBits = EstimateFseBits(counts, norm.AsSlice(), actualMax, tableLog) + hdrBytes.Len() * 8
+		// Require at least 4 bytes (32 bits) savings to justify custom FSE table build.
+		if custBits + 32 >= predBits {
+			return ChosenSeqFse{
+				mode: 0
+				rleSym: 0
+				enc: predEnc
+				hdrBytes: []
+			}
+		}
+	}
+	let dec = match BuildFseDecTable(norm.AsSlice(), tableLog) {
+		.Ok(d) => d
+		.Err(_) => return ChosenSeqFse{
+			mode: 0
+			rleSym: 0
+			enc: predEnc
+			hdrBytes: []
+		}
+	}
+	let enc = BuildFseEncTable(dec, actualMax)
+	ChosenSeqFse{
+		mode: 2
+		rleSym: 0
+		enc: enc
+		hdrBytes: hdrBytes
+	}
+}
+
 fun EncodeSequencesSectionInto(
 	out: List[U8],
 	seqLl: List[I64],
@@ -236,8 +424,11 @@ fun EncodeSequencesSectionInto(
 		out.Push(((rem >> 8) & 0xFF) as U8)
 	}
 
-	// Precompute codes and extra bits into a single compact sequence array (9 parallel lists -> 1 list)
+	// Precompute codes, extra bits, and symbol frequencies for dynamic FSE selection.
 	seqs.Clear()
+	var llCounts: Array[I64, 36] = Array.Zero()
+	var ofCounts: Array[I64, 32] = Array.Zero()
+	var mlCounts: Array[I64, 53] = Array.Zero()
 	var llIsRle = true
 	var ofIsRle = true
 	var mlIsRle = true
@@ -250,6 +441,9 @@ fun EncodeSequencesSectionInto(
 		let llE = EncodeLlCode(seqLl[i], llBase, llExtra)
 		let mlE = EncodeMlCode(seqMl[i], mlBase, mlExtra)
 		let ofE = EncodeOfCode(seqOfVal[i])
+		llCounts.Set(llE.0, llCounts[llE.0] + 1)
+		ofCounts.Set(ofE.0, ofCounts[ofE.0] + 1)
+		mlCounts.Set(mlE.0, mlCounts[mlE.0] + 1)
 		if i == 0 {
 			llFirst = llE.0
 			mlFirst = mlE.0
@@ -279,40 +473,53 @@ fun EncodeSequencesSectionInto(
 		i += 1
 	}
 
-	let llMode = if llIsRle { 1 } else { 0 }
-	let ofMode = if ofIsRle { 1 } else { 0 }
-	let mlMode = if mlIsRle { 1 } else { 0 }
+	let llCh = ChooseSequenceFse(llCounts.AsSlice(), numSeq, 35, 9, llIsRle, llFirst, PREDEFINED_LL_NORM, 6, predLlEnc)
+	let ofCh = ChooseSequenceFse(ofCounts.AsSlice(), numSeq, 31, 8, ofIsRle, ofFirst, PREDEFINED_OF_NORM, 5, predOfEnc)
+	let mlCh = ChooseSequenceFse(mlCounts.AsSlice(), numSeq, 52, 9, mlIsRle, mlFirst, PREDEFINED_ML_NORM, 6, predMlEnc)
 
-	out.Push(((llMode << 6) | (ofMode << 4) | (mlMode << 2)) as U8)
-	if llIsRle {
-		out.Push(llFirst as U8)
+	out.Push(((llCh.mode << 6) | (ofCh.mode << 4) | (mlCh.mode << 2)) as U8)
+	if llCh.mode == 1 {
+		out.Push(llCh.rleSym as U8)
+	} else if llCh.mode == 2 {
+		AppendSlice(out, llCh.hdrBytes, 0, llCh.hdrBytes.Len())
 	}
-	if ofIsRle {
-		out.Push(ofFirst as U8)
+	if ofCh.mode == 1 {
+		out.Push(ofCh.rleSym as U8)
+	} else if ofCh.mode == 2 {
+		AppendSlice(out, ofCh.hdrBytes, 0, ofCh.hdrBytes.Len())
 	}
-	if mlIsRle {
-		out.Push(mlFirst as U8)
+	if mlCh.mode == 1 {
+		out.Push(mlCh.rleSym as U8)
+	} else if mlCh.mode == 2 {
+		AppendSlice(out, mlCh.hdrBytes, 0, mlCh.hdrBytes.Len())
 	}
+
+	let llEnc = llCh.enc
+	let ofEnc = ofCh.enc
+	let mlEnc = mlCh.enc
+	let llRle = llCh.mode == 1
+	let ofRle = ofCh.mode == 1
+	let mlRle = mlCh.mode == 1
 
 	// Encode backward bitstream (exact inverse of DecodeCompressedBlock)
 	var bw = BackwardBitWriter.NewReusing(streamBuf)
 
 	let last = numSeq - 1
 	let lastSeq = seqs[last]
-	var llState = if llIsRle {
+	var llState = if llRle {
 		0
 	} else {
-		predLlEnc.firstState[lastSeq.llCode]
+		llEnc.firstState[lastSeq.llCode]
 	}
-	var mlState = if mlIsRle {
+	var mlState = if mlRle {
 		0
 	} else {
-		predMlEnc.firstState[lastSeq.mlCode]
+		mlEnc.firstState[lastSeq.mlCode]
 	}
-	var ofState = if ofIsRle {
+	var ofState = if ofRle {
 		0
 	} else {
-		predOfEnc.firstState[lastSeq.ofCode]
+		ofEnc.firstState[lastSeq.ofCode]
 	}
 
 	// Last sequence extra bits in reverse of decode order (decode: OF, ML, LL -> encode: LL, ML, OF)
@@ -324,20 +531,20 @@ fun EncodeSequencesSectionInto(
 	for idx >= 0 {
 		let cur = seqs[idx]
 		// State updates (decode order: LL, ML, OF -> encode order: OF, ML, LL)
-		if !ofIsRle {
-			let ofPos = cur.ofCode * predOfEnc.tableSize + ofState
-			bw.WriteBits(predOfEnc.emitBits[ofPos], predOfEnc.emitNbBits[ofPos])
-			ofState = predOfEnc.prevState[ofPos]
+		if !ofRle {
+			let ofPos = cur.ofCode * ofEnc.tableSize + ofState
+			bw.WriteBits(ofEnc.emitBits[ofPos], ofEnc.emitNbBits[ofPos])
+			ofState = ofEnc.prevState[ofPos]
 		}
-		if !mlIsRle {
-			let mlPos = cur.mlCode * predMlEnc.tableSize + mlState
-			bw.WriteBits(predMlEnc.emitBits[mlPos], predMlEnc.emitNbBits[mlPos])
-			mlState = predMlEnc.prevState[mlPos]
+		if !mlRle {
+			let mlPos = cur.mlCode * mlEnc.tableSize + mlState
+			bw.WriteBits(mlEnc.emitBits[mlPos], mlEnc.emitNbBits[mlPos])
+			mlState = mlEnc.prevState[mlPos]
 		}
-		if !llIsRle {
-			let llPos = cur.llCode * predLlEnc.tableSize + llState
-			bw.WriteBits(predLlEnc.emitBits[llPos], predLlEnc.emitNbBits[llPos])
-			llState = predLlEnc.prevState[llPos]
+		if !llRle {
+			let llPos = cur.llCode * llEnc.tableSize + llState
+			bw.WriteBits(llEnc.emitBits[llPos], llEnc.emitNbBits[llPos])
+			llState = llEnc.prevState[llPos]
 		}
 
 		// Sequence extra bits (decode order: OF, ML, LL -> encode order: LL, ML, OF)
@@ -349,14 +556,14 @@ fun EncodeSequencesSectionInto(
 	}
 
 	// Flush initial FSE states in reverse of decode order (decode: LL, OF, ML -> encode: ML, OF, LL)
-	if !mlIsRle {
-		bw.WriteBits(mlState, predMlEnc.accuracyLog)
+	if !mlRle {
+		bw.WriteBits(mlState, mlEnc.accuracyLog)
 	}
-	if !ofIsRle {
-		bw.WriteBits(ofState, predOfEnc.accuracyLog)
+	if !ofRle {
+		bw.WriteBits(ofState, ofEnc.accuracyLog)
 	}
-	if !llIsRle {
-		bw.WriteBits(llState, predLlEnc.accuracyLog)
+	if !llRle {
+		bw.WriteBits(llState, llEnc.accuracyLog)
 	}
 
 	let streamBytes = bw.Finish()
@@ -453,19 +660,25 @@ def RepOffsets {
 	}
 }
 
-fun FindBestMatch(
-	data: List[U8],
+/// Zero-allocation `@NoGC` match finder over pinned raw pointers (`*U8` input and compact `*U32` hash chains).
+/// Stored `U32` entries represent `pos + 1` (`0u32` = empty).
+@NoGC
+@Unsafe
+fun FindBestMatchPtr(
+	p: *U8,
 	pos: I64,
 	blockEnd: I64,
 	windowSize: I64,
 	chainDepth: I64,
-	head: List[I64],
-	prev: List[I64],
-	hashBits: I64,
-	hashMask: I64,
+	head: *U32,
+	prev: *U32,
+	hashShift: U32,
+	hashMask: U32,
 	windowMask: I64,
 	litLen: I64,
-	reps: RepOffsets,
+	rep1: I64,
+	rep2: I64,
+	rep3: I64,
 ) -> struct(I64, I64) {
 	let maxAvail = blockEnd - pos
 	if maxAvail < 3 {
@@ -474,37 +687,40 @@ fun FindBestMatch(
 
 	var bestLen: I64 = 0
 	var bestOff: I64 = 0
+	let b0 = p[pos]
+	let b1 = p[pos + 1]
+	let b2 = p[pos + 2]
 
-	// 1. Check repeat offsets first (minimum match length 3) without allocating a candidate list
+	// 1. Check repeat offsets first (minimum match length 3)
 	var rIdx: I64 = 0
 	for rIdx < 3 {
 		let candOff = if litLen > 0 {
 			if rIdx == 0 {
-				reps.rep1
+				rep1
 			} else if rIdx == 1 {
-				reps.rep2
+				rep2
 			} else {
-				reps.rep3
+				rep3
 			}
 		} else {
 			if rIdx == 0 {
-				reps.rep2
+				rep2
 			} else if rIdx == 1 {
-				reps.rep3
+				rep3
 			} else {
-				reps.rep1 - 1
+				rep1 - 1
 			}
 		}
 		if candOff > 0 && candOff <= pos && candOff <= windowSize {
 			let candPos = pos - candOff
-			if data[candPos + bestLen] == data[pos + bestLen] && data[candPos] == data[pos] &&
-					data[candPos + 1] == data[pos + 1] && data[candPos + 2] == data[pos + 2] {
-				let ml = MatchLenAt(data, candPos, pos, blockEnd)
-				if ml >= 3 && ml > bestLen {
+			if p[candPos + bestLen] == p[pos + bestLen] && p[candPos] == b0 &&
+					p[candPos + 1] == b1 && p[candPos + 2] == b2 {
+				let ml = 3 + MatchLenPtr(p, candPos + 3, pos + 3, blockEnd)
+				if ml > bestLen {
 					bestLen = ml
 					bestOff = candOff
 					if bestLen >= 128 || bestLen >= maxAvail {
-						break
+						return .(bestLen, bestOff)
 					}
 				}
 			}
@@ -512,94 +728,105 @@ fun FindBestMatch(
 		rIdx += 1
 	}
 
-	if bestLen >= 128 || bestLen >= maxAvail || maxAvail < 4 {
+	if maxAvail < 4 {
 		return .(bestLen, bestOff)
 	}
 
 	// 2. Hash chain search (minimum match length 4 for non-repeat offsets)
-	let posTag = ReadLeU32(data, pos)
-	let h = (((posTag as U64 * 2654435761 as U64) >> ((32 - hashBits) as U64)) & (hashMask as U64)) as I64
-	var cand = head[h]
+	let posTag = ZstdReadU32LEPtr(p + pos)
+	let h = (((posTag * 2654435761u32) >> hashShift) & hashMask) as I64
+	var candPlus1 = head[h]
 	var steps: I64 = 0
-	for cand >= 0 && steps < chainDepth {
+	var targetByte = p[pos + bestLen]
+	for candPlus1 != 0u32 && steps < chainDepth {
+		let cand = candPlus1 as I64 - 1
 		let off = pos - cand
 		if off <= 0 || off > windowSize {
 			break
 		}
-		if data[cand + bestLen] == data[pos + bestLen] && ReadLeU32(data, cand) == posTag {
-			let ml = MatchLenAt(data, cand, pos, blockEnd)
-			if ml >= 4 {
-				// Prefer strictly longer match, or equal length if closer than non-repeat best
-				if ml > bestLen || (ml == bestLen && bestOff > off && bestLen >= 4) {
-					bestLen = ml
-					bestOff = off
-					if bestLen >= 128 || bestLen >= maxAvail {
-						break
-					}
+		if p[cand + bestLen] == targetByte && ZstdReadU32LEPtr(p + cand) == posTag {
+			let ml = 4 + MatchLenPtr(p, cand + 4, pos + 4, blockEnd)
+			if ml > bestLen || (ml == bestLen && bestOff > off && bestLen >= 4) {
+				bestLen = ml
+				bestOff = off
+				if bestLen >= 128 || bestLen >= maxAvail {
+					break
 				}
+				targetByte = p[pos + bestLen]
 			}
 		}
-		let nextCand = prev[cand & windowMask]
-		if nextCand >= cand {
+		let nextPlus1 = prev[cand & windowMask]
+		if nextPlus1 >= candPlus1 {
 			break
 		}
-		cand = nextCand
+		candPlus1 = nextPlus1
 		steps += 1
 	}
 
 	.(bestLen, bestOff)
 }
 
-fun InsertHash(
-	data: List[U8],
+@NoGC
+@Unsafe
+@Inline
+fun InsertHashPtr(
+	p: *U8,
+	dataLen: I64,
 	pos: I64,
-	head: List[I64],
-	prev: List[I64],
-	hashBits: I64,
-	hashMask: I64,
+	head: *U32,
+	prev: *U32,
+	hashShift: U32,
+	hashMask: U32,
 	windowMask: I64,
 ) {
-	if pos + 4 <= data.Len() {
-		let h = Hash4(data, pos, hashBits, hashMask)
+	if pos + 4 <= dataLen {
+		let h = (((ZstdReadU32LEPtr(p + pos) * 2654435761u32) >> hashShift) & hashMask) as I64
 		prev[pos & windowMask] = head[h]
-		head[h] = pos
+		head[h] = (pos + 1) as U32
 	}
 }
 
 struct CompHashTables {
-	head: List[I64]
-	prev: List[I64]
+	head: List[U32]
+	prev: List[U32]
 	hashBits: I64
 	hashMask: I64
 	prevMask: I64
 }
 
-/// Scales the LZ77 hash table size with the input size so short inputs do not pay for a
-/// full 32K-entry table, while larger inputs keep the full 15-bit table for compression ratio.
+/// Scales the LZ77 hash table size with the input size: up to 15-bit (32K) for <= 128 KiB,
+/// expanding to 16-bit (64K) for larger multi-block payloads to reduce collisions across 2-4 MiB windows.
 fun CompHashBits(n: I64) -> I64 {
-	let target = if n >= COMP_MAX_HASH_SIZE / 2 {
-		COMP_MAX_HASH_SIZE
+	let maxBits = if n > MAX_BLOCK_SIZE {
+		COMP_LARGE_HASH_BITS
 	} else {
-		n * 2
+		COMP_MAX_HASH_BITS
 	}
+	let maxSize = 1 << maxBits
+	let target = if n >= maxSize / 2 { maxSize } else { n * 2 }
 	var bits: I64 = 4
 	var size: I64 = 16
-	for size < target && bits < COMP_MAX_HASH_BITS {
+	for size < target && bits < maxBits {
 		size = size << 1
 		bits += 1
 	}
 	bits
 }
 
+/// Returns the RFC 8878 compression window size for `(n, level, writeContentSize)`.
+/// Uses single-segment exact `n` for <= 128 KiB, 1 MiB for level <= 1, and up to 4 MiB for level >= 2
+/// (clamped to the smallest power of two >= max(128 KiB, n)).
 fun CompressorWindowSize(n: I64, level: I64, writeContentSize: Bool) -> I64 {
 	let useSingleSeg = writeContentSize && n <= MAX_BLOCK_SIZE
 	if useSingleSeg {
-		n
-	} else if level >= 6 {
-		524288
-	} else {
-		131072
+		return n
 	}
+	let maxWin = if level <= 1 { 1048576 } else { 4194304 }
+	var w: I64 = 131072
+	for w < n && w < maxWin {
+		w = w << 1
+	}
+	w
 }
 
 fun WriteZstdFrameHeader(out: List[U8], n: I64, opts: CompressOptions, windowSize: I64) {
@@ -618,8 +845,13 @@ fun WriteZstdFrameHeader(out: List[U8], n: I64, opts: CompressOptions, windowSiz
 			PushLeU32(out, n as U32)
 		}
 	} else {
-		// Single_Segment_Flag = 0 + Window_Descriptor
-		let wdByte = if windowSize == 524288 { 9 << 3 } else { 7 << 3 }
+		// Single_Segment_Flag = 0 + Window_Descriptor (windowSize is a power of 2 >= 1024)
+		let exp = if windowSize >= 1024 {
+			HighBit(windowSize) - 10
+		} else {
+			0
+		}
+		let wdByte = (exp << 3) & 0xF8
 		if !opts.writeContentSize {
 			out.Push(checksumBit as U8)
 			out.Push(wdByte as U8)
@@ -639,39 +871,26 @@ fun WriteZstdFrameHeader(out: List[U8], n: I64, opts: CompressOptions, windowSiz
 	}
 }
 
-fun FillI64MinusOne(dst: List[I64], count: I64) {
+fun FillU32Zero(dst: List[U32], count: I64) {
 	if count <= 0 {
 		return
 	}
 	dst.Clear()
 	dst.Reserve(count)
-	// SAFETY: `dst.Reserve(count)` guarantees capacity >= `count`, and the
-	// following `fixed` loop initializes every slot in `0..count` to `-1`.
+	// SAFETY: `dst.Reserve(count)` guarantees capacity >= `count`, and `mem.Set` zeroes all `count * 4` bytes.
 	unsafe dst.SetLen(count)
 	fixed (dst) {
-		// SAFETY: `dst` is pinned by `fixed` with length and capacity >= `count`;
-		// writes stay strictly inside `0..count`.
-		unsafe {
-			let p = dst.AsPtr()
-			var i: I64 = 0
-			for i + 4 <= count {
-				p[i] = -1
-				p[i + 1] = -1
-				p[i + 2] = -1
-				p[i + 3] = -1
-				i += 4
-			}
-			for i < count {
-				p[i] = -1
-				i += 1
-			}
-		}
+		unsafe mem.Set(dst.AsPtr() as *U8, 0u8, count * 4)
 	}
 }
 
 fun NewCompHashTables(level: I64, n: I64, windowSize: I64) -> CompHashTables {
-	// Hash table for LZ77 (prev table sized to min(n, windowSize) rounded up to a power of two)
-	let wantPrevSize = if windowSize > 131072 { 524288 } else { 131072 }
+	// Compact U32 hash/chain tables sized to min(pow2(n), windowSize)
+	let wantPrevSize = if windowSize > 131072 {
+		windowSize
+	} else {
+		131072
+	}
 	var prevSize: I64 = 16
 	for prevSize < n && prevSize < wantPrevSize {
 		prevSize = prevSize << 1
@@ -681,13 +900,13 @@ fun NewCompHashTables(level: I64, n: I64, windowSize: I64) -> CompHashTables {
 	}
 	let hashBits = CompHashBits(n)
 	let hashSize = 1 << hashBits
-	var head = List[I64].WithCapacity(0)
-	var prev = List[I64].WithCapacity(0)
+	var head = List[U32].WithCapacity(0)
+	var prev = List[U32].WithCapacity(0)
 	if level >= 1 && n >= 16 {
-		head = List[I64].WithCapacity(hashSize)
-		prev = List[I64].WithCapacity(prevSize)
-		FillI64MinusOne(head, hashSize)
-		FillI64MinusOne(prev, prevSize)
+		head = List[U32].WithCapacity(hashSize)
+		prev = List[U32].WithCapacity(prevSize)
+		FillU32Zero(head, hashSize)
+		FillU32Zero(prev, prevSize)
 	}
 	CompHashTables{
 		head: head

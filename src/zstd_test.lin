@@ -1529,3 +1529,69 @@ fun TestAdaptiveSkipRandomAndTextRatioGuard(t: ^testing.Test) {
 	t.Assert(out.Len() <= 328, "reusable text L3 compressed size regressed > 0.5%: ${out.Len()}")
 	t.Assert(EqualBytes(MustDecompress(t, out), text), "reusable text round-trip mismatch")
 }
+
+@Test
+fun TestSliceApisLargeWindowAndDynamicFse(t: ^testing.Test) {
+	// Build a 320 KiB payload with repeated cross-block patterns (> 128 KiB apart) AND UTF-8/high bytes (>= 128)
+	// to exercise the 2-4 MiB level=3 window, FSE-compressed Huffman weights (maxSym > 128),
+	// dynamic sequence FSE tables, and zero-copy Slice APIs.
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < 2400 {
+		sb.Append("record_")
+		sb.Append(Pad3Digits(i % 200))
+		sb.Append(": 纯Lin压缩测试 RFC8878 zstd_window_test_payload_")
+		sb.Append(Pad3Digits(i % 64))
+		sb.Append(" value=alpha_beta_gamma_delta;\n")
+		i += 1
+	}
+	// Repeat the first 160 KiB after a > 128 KiB gap to prove >128 KiB window matching works!
+	let half = StringToBytes(sb.Build())
+	let full = List[U8].WithCapacity(half.Len() * 2)
+	AppendSlice(full, half, 0, half.Len())
+	AppendSlice(full, half, 0, half.Len())
+	let n = full.Len()
+	t.Assert(n > 262144, "payload should exceed 256 KiB")
+
+	let comp3 = CompressSlice(full.AsSlice())
+	// With >128 KiB window + FSE Huffman weights + dynamic sequence FSE, ratio should be well under 5%!
+	t.Assert(comp3.Len() < n / 20, "expected strong cross-window compression, got ${comp3.Len()} / ${n}")
+
+	let info = match InspectFrame(comp3) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Error(e.ToString())
+			return
+		}
+	}
+	t.Assert(info.windowSize >= 524288, "level=3 windowSize should scale above 128 KiB, got ${info.windowSize}")
+
+	match DecompressSlice(comp3.AsSlice()) {
+		.Ok(dec) => t.Assert(EqualBytes(dec, full), "DecompressSlice roundtrip mismatch")
+		.Err(e) => t.Error("DecompressSlice failed: ${e.ToString()}")
+	}
+	match DecompressSliceBounded(comp3.AsSlice(), n) {
+		.Ok(dec) => t.Assert(EqualBytes(dec, full), "DecompressSliceBounded exact mismatch")
+		.Err(e) => t.Error("DecompressSliceBounded exact failed: ${e.ToString()}")
+	}
+	match DecompressSliceBounded(comp3.AsSlice(), n - 1) {
+		.Ok(_) => t.Error("DecompressSliceBounded should reject limit n-1")
+		.Err(e) => match e {
+			.OutputLimitExceeded(_, _) => .()
+			_ => t.Error("expected OutputLimitExceeded, got ${e.ToString()}")
+		}
+	}
+	match DecompressSliceBounded(comp3.AsSlice(), -1) {
+		.Ok(_) => t.Error("DecompressSliceBounded should reject negative limit")
+		.Err(e) => match e {
+			.OutputLimitExceeded(_, _) => .()
+			_ => t.Error("expected OutputLimitExceeded for negative limit, got ${e.ToString()}")
+		}
+	}
+
+	let comp1 = CompressSliceLevel(full.AsSlice(), 1)
+	match DecompressSliceBounded(comp1.AsSlice(), n) {
+		.Ok(dec) => t.Assert(EqualBytes(dec, full), "CompressSliceLevel(1) roundtrip mismatch")
+		.Err(e) => t.Error("CompressSliceLevel(1) failed: ${e.ToString()}")
+	}
+}

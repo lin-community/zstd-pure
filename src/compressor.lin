@@ -5,8 +5,8 @@
 
 /// Reusable Zstandard compression context.
 pub struct Compressor {
-	head: List[I64]
-	prev: List[I64]
+	head: List[U32]
+	prev: List[U32]
 	literals: List[U8]
 	seqLl: List[I64]
 	seqMl: List[I64]
@@ -49,14 +49,15 @@ def Compressor {
 	}
 
 	fun ResetHashTables(var self, hashSize: I64, prevSize: I64) {
-		FillI64MinusOne(self.head, hashSize)
-		FillI64MinusOne(self.prev, prevSize)
+		FillU32Zero(self.head, hashSize)
+		FillU32Zero(self.prev, prevSize)
 	}
 
 	/// Compresses `data` into caller-supplied `out` (cleared first), reusing internal tables.
 	pub fun CompressInto(var self, data: List[U8], opts: CompressOptions, out: List[U8]) {
+		let sl = data.AsSlice()
 		out.Clear()
-		let n = data.Len()
+		let n = sl.Len()
 		let level = if opts.level < 0 {
 			0
 		} else if opts.level > 19 {
@@ -70,23 +71,36 @@ def Compressor {
 		if n == 0 {
 			PushLeU24(out, 1)
 			if opts.checksum {
-				PushLeU32(out, ContentChecksum(data))
+				PushLeU32(out, ContentChecksumSlice(sl))
 			}
 			return
 		}
 		let chainDepth = if level <= 1 {
+			2
+		} else if level <= 3 {
+			8
+		} else if level <= 6 {
+			32
+		} else if level <= 12 {
+			64
+		} else {
+			128
+		}
+		let maxInsert = if level <= 1 {
 			4
 		} else if level <= 3 {
-			16
+			12
 		} else if level <= 6 {
-			48
-		} else if level <= 12 {
-			96
+			24
 		} else {
-			192
+			48
 		}
 		let useLazy = level >= 4
-		let wantPrevSize = if windowSize > 131072 { 524288 } else { 131072 }
+		let wantPrevSize = if windowSize > 131072 {
+			windowSize
+		} else {
+			131072
+		}
 		var prevSize: I64 = 16
 		for prevSize < n && prevSize < wantPrevSize {
 			prevSize = prevSize << 1
@@ -110,12 +124,12 @@ def Compressor {
 			}
 			let blockLen = blockEnd - blockStart
 			let lastBit = if blockEnd == n { 1 } else { 0 }
-			if IsAllSameByte(data, blockStart, blockEnd) {
+			if IsAllSameByteSlice(sl, blockStart, blockEnd) {
 				PushLeU24(out, (blockLen << 3) | (1 << 1) | lastBit)
-				out.Push(data[blockStart])
+				out.Push(sl[blockStart])
 				if level >= 1 && n >= 16 {
-					IndexRleBlockBoundaryHashes(
-						data,
+					IndexRleBlockBoundaryHashesSlice(
+						sl,
 						blockStart,
 						blockEnd,
 						self.head,
@@ -129,84 +143,29 @@ def Compressor {
 				continue
 			}
 			if level == 0 || blockLen < 16 {
-				AppendRawBlock(out, data, blockStart, blockEnd, lastBit)
+				AppendRawBlockSlice(out, sl, blockStart, blockEnd, lastBit)
 				blockStart = blockEnd
 				continue
 			}
-			// Build LZ77 sequences reusing scratch buffers.
-			self.literals.Clear()
-			self.seqLl.Clear()
-			self.seqMl.Clear()
-			self.seqOfVal.Clear()
-			var tmpReps = RepOffsets{ rep1: reps.rep1; rep2: reps.rep2; rep3: reps.rep3 }
-			var anchor = blockStart
-			var pos = blockStart
-			var missCount: I64 = 0
-			for pos < blockEnd {
-				let curLitLen = pos - anchor
-				let m = FindBestMatch(
-					data,
-					pos,
-					blockEnd,
-					windowSize,
-					chainDepth,
-					self.head,
-					self.prev,
-					hashBits,
-					hashMask,
-					prevMask,
-					curLitLen,
-					tmpReps,
-				)
-				let bestLen = m.0
-				let bestOff = m.1
-				if useLazy && bestLen >= 3 && bestLen < 64 && pos + 1 < blockEnd {
-					InsertHash(data, pos, self.head, self.prev, hashBits, hashMask, prevMask)
-					let mNext = FindBestMatch(
-						data,
-						pos + 1,
-						blockEnd,
-						windowSize,
-						chainDepth / 2,
-						self.head,
-						self.prev,
-						hashBits,
-						hashMask,
-						prevMask,
-						curLitLen + 1,
-						tmpReps,
-					)
-					if mNext.0 >= bestLen + 2 {
-						pos += 1
-						continue
-					}
-				} else {
-					InsertHash(data, pos, self.head, self.prev, hashBits, hashMask, prevMask)
-				}
-				if bestLen >= 3 {
-					AppendSlice(self.literals, data, anchor, pos - anchor)
-					let ll = pos - anchor
-					let ofVal = tmpReps.EncodeOffsetAndUpdate(ll, bestOff)
-					self.seqLl.Push(ll)
-					self.seqMl.Push(bestLen)
-					self.seqOfVal.Push(ofVal)
-					var stepPos = pos + 1
-					let matchEnd = pos + bestLen
-					let idxLimit = if bestLen > 32 { pos + 32 } else { matchEnd }
-					for stepPos < idxLimit {
-						InsertHash(data, stepPos, self.head, self.prev, hashBits, hashMask, prevMask)
-						stepPos += 1
-					}
-					pos = matchEnd
-					anchor = pos
-					missCount = 0
-				} else {
-					let step = IncompressibleStep(missCount)
-					missCount += step
-					pos += step
-				}
-			}
-			AppendSlice(self.literals, data, anchor, blockEnd - anchor)
+			let tmpReps = BuildLzBlockSliceInto(
+				sl,
+				blockStart,
+				blockEnd,
+				windowSize,
+				chainDepth,
+				maxInsert,
+				useLazy,
+				self.head,
+				self.prev,
+				hashBits,
+				hashMask,
+				prevMask,
+				reps,
+				self.literals,
+				self.seqLl,
+				self.seqMl,
+				self.seqOfVal,
+			)
 			self.blkBuf.Clear()
 			if self.literals.Len() >= 4 && IsAllSameByte(self.literals, 0, self.literals.Len()) {
 				WriteRawOrRleLiteralsHeader(self.blkBuf, 1, self.literals.Len())
@@ -241,12 +200,12 @@ def Compressor {
 				AppendSlice(out, self.blkBuf, 0, self.blkBuf.Len())
 				reps = tmpReps
 			} else {
-				AppendRawBlock(out, data, blockStart, blockEnd, lastBit)
+				AppendRawBlockSlice(out, sl, blockStart, blockEnd, lastBit)
 			}
 			blockStart = blockEnd
 		}
 		if opts.checksum {
-			PushLeU32(out, ContentChecksum(data))
+			PushLeU32(out, ContentChecksumSlice(sl))
 		}
 	}
 

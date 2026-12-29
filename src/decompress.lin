@@ -111,16 +111,16 @@ fun NewFrameDecoderState() -> FrameDecoderState {
 }
 
 /// Inspects the frame header starting at byte offset `pos` in `data`.
-fun InspectFrameAt(data: List[U8], pos: I64) -> FrameInfo ! ZstdError {
+fun InspectFrameAt(data: Slice[U8], pos: I64) -> FrameInfo ! ZstdError {
 	if pos + 4 > data.Len() {
 		return .Err(.UnexpectedEof("frame magic"))
 	}
-	let magic = ReadLeU32(data, pos)
+	let magic = ReadLeU32Slice(data, pos)
 	if (magic & SKIPPABLE_MAGIC_MASK) == SKIPPABLE_MAGIC_BASE {
 		if pos + 8 > data.Len() {
 			return .Err(.UnexpectedEof("skippable frame size"))
 		}
-		let skipSize = ReadLeU32(data, pos + 4) as I64
+		let skipSize = ReadLeU32Slice(data, pos + 4) as I64
 		return .Ok(FrameInfo{
 			kind: .Skippable
 			magic: magic
@@ -179,13 +179,13 @@ fun InspectFrameAt(data: List[U8], pos: I64) -> FrameInfo ! ZstdError {
 		if cur + 2 > data.Len() {
 			return .Err(.UnexpectedEof("2-byte dictionary ID"))
 		}
-		dictId = ReadLeU16(data, cur) as U32
+		dictId = ReadLeU16Slice(data, cur) as U32
 		cur += 2
 	} else if dictIdFlag == 3 {
 		if cur + 4 > data.Len() {
 			return .Err(.UnexpectedEof("4-byte dictionary ID"))
 		}
-		dictId = ReadLeU32(data, cur)
+		dictId = ReadLeU32Slice(data, cur)
 		cur += 4
 	}
 
@@ -205,21 +205,21 @@ fun InspectFrameAt(data: List[U8], pos: I64) -> FrameInfo ! ZstdError {
 			return .Err(.UnexpectedEof("2-byte frame content size"))
 		}
 		hasContentSize = true
-		contentSize = ReadLeU16(data, cur) + 256
+		contentSize = ReadLeU16Slice(data, cur) + 256
 		cur += 2
 	} else if fcsFlag == 2 {
 		if cur + 4 > data.Len() {
 			return .Err(.UnexpectedEof("4-byte frame content size"))
 		}
 		hasContentSize = true
-		contentSize = ReadLeU32(data, cur) as I64
+		contentSize = ReadLeU32Slice(data, cur) as I64
 		cur += 4
 	} else {
 		if cur + 8 > data.Len() {
 			return .Err(.UnexpectedEof("8-byte frame content size"))
 		}
 		hasContentSize = true
-		let fcsU64 = ReadLeU64(data, cur)
+		let fcsU64 = ReadLeU64Slice(data, cur)
 		if fcsU64 > 0x7FFFFFFFFFFFFFFF as U64 {
 			return .Err(.WindowSizeTooLarge(MAX_WINDOW_SIZE + 1))
 		}
@@ -247,10 +247,10 @@ fun InspectFrameAt(data: List[U8], pos: I64) -> FrameInfo ! ZstdError {
 
 /// Inspects the first frame header in `data` without decompressing the payload.
 pub fun InspectFrame(data: List[U8]) -> FrameInfo ! ZstdError {
-	InspectFrameAt(data, 0)
+	InspectFrameAt(data.AsSlice(), 0)
 }
 
-fun DecodeSequenceCount(data: List[U8], pIn: I64, blockEnd: I64) -> struct(I64, I64) ! ZstdError {
+fun DecodeSequenceCount(data: Slice[U8], pIn: I64, blockEnd: I64) -> struct(I64, I64) ! ZstdError {
 	if pIn >= blockEnd {
 		return .Err(.UnexpectedEof("sequences count"))
 	}
@@ -278,7 +278,7 @@ fun DecodeSequenceCount(data: List[U8], pIn: I64, blockEnd: I64) -> struct(I64, 
 }
 
 fun LoadSequenceTable(
-	data: List[U8],
+	data: Slice[U8],
 	pos: I64,
 	blockEnd: I64,
 	mode: I64,

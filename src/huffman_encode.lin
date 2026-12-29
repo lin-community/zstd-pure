@@ -64,6 +64,96 @@ fun CountLiteralFreqs(literals: List[U8], var freqs: Array[I64, 256]) -> struct(
 	.(distinct, maxSym)
 }
 
+/// Encodes `numExplicit` Huffman weights (`weights[0..numExplicit-1]`, each in `0..11`)
+/// using RFC 8878 §4.2.1.1 FSE-compressed weights (2 interleaved states) into `payload`.
+/// Returns `true` if a valid FSE weight header (`compSize in 1..127`) was written.
+fun TryWriteFseHuffmanWeights(weights: List[I64], numExplicit: I64, payload: List[U8]) -> Bool {
+	if numExplicit < 2 || numExplicit > 255 {
+		return false
+	}
+	var wCounts: Array[I64, 16] = Array.Zero()
+	var maxW: I64 = 0
+	var distinctW: I64 = 0
+	var i: I64 = 0
+	for i < numExplicit {
+		let wt = weights[i]
+		if wt < 0 || wt > MAX_HUFFMAN_BITS {
+			return false
+		}
+		if wCounts[wt] == 0 {
+			distinctW += 1
+		}
+		wCounts.Set(wt, wCounts[wt] + 1)
+		if wt > maxW {
+			maxW = wt
+		}
+		i += 1
+	}
+	if distinctW < 2 {
+		return false
+	}
+
+	let tableLog: I64 = if numExplicit >= 64 { 6 } else { 5 }
+	let norm = List[I64].WithCapacity(maxW + 1)
+	if !NormalizeFseCounts(wCounts.AsSlice(), maxW, numExplicit, tableLog, norm) {
+		return false
+	}
+	let dec = match BuildFseDecTable(norm.AsSlice(), tableLog) {
+		.Ok(d) => d
+		.Err(_) => return false
+	}
+	let enc = BuildFseEncTable(dec, maxW)
+
+	let fseBuf = List[U8].WithCapacity(128)
+	EncodeFseHeader(norm.AsSlice(), maxW, tableLog, fseBuf)
+
+	// Encode weights with 2 interleaved FSE states in exact reverse of DecodeHuffmanTable.
+	var bw = BackwardBitWriter.NewWithCapacity(numExplicit)
+	var state1: I64 = 0
+	var state2: I64 = 0
+	if (numExplicit & 1) == 0 {
+		// Even count: final pair emitted is w[n-2] (state1) then w[n-1] (state2) on EOF.
+		state1 = enc.firstState[weights[numExplicit - 2]]
+		state2 = enc.firstState[weights[numExplicit - 1]]
+	} else {
+		// Odd count: final pair emitted is w[n-2] (state2) then w[n-1] (state1) on EOF.
+		state2 = enc.firstState[weights[numExplicit - 2]]
+		state1 = enc.firstState[weights[numExplicit - 1]]
+	}
+	if state1 < 0 || state2 < 0 {
+		return false
+	}
+
+	var idx = numExplicit - 3
+	for idx >= 0 {
+		let wt = weights[idx]
+		if (idx & 1) == 0 {
+			let pos = wt * enc.tableSize + state1
+			bw.WriteBits(enc.emitBits[pos], enc.emitNbBits[pos])
+			state1 = enc.prevState[pos]
+		} else {
+			let pos = wt * enc.tableSize + state2
+			bw.WriteBits(enc.emitBits[pos], enc.emitNbBits[pos])
+			state2 = enc.prevState[pos]
+		}
+		idx -= 1
+	}
+
+	// Flush initial FSE states in reverse of decode order (decode reads state1 then state2).
+	bw.WriteBits(state2, tableLog)
+	bw.WriteBits(state1, tableLog)
+	let streamBytes = bw.Finish()
+	AppendSlice(fseBuf, streamBytes, 0, streamBytes.Len())
+
+	let compSize = fseBuf.Len()
+	if compSize <= 0 || compSize >= 128 {
+		return false
+	}
+	payload.Push(compSize as U8)
+	AppendSlice(payload, fseBuf, 0, compSize)
+	true
+}
+
 fun EncodeHuffmanWithFreqs(
 	literals: List[U8],
 	freqs: Array[I64, 256],
@@ -150,21 +240,29 @@ fun EncodeHuffmanWithFreqs(
 		i += 1
 	}
 
-	// Build direct weight header: headerByte = 127 + numExplicitWeights, where numExplicitWeights = maxSym
+	// Build Huffman weight header:
+	// - Direct 4-bit weights (headerByte = 127 + numExplicit) when maxSym <= 128
+	// - FSE-compressed weights (headerByte < 128) when maxSym > 128 (or when smaller for large ASCII alphabets)
 	let payload = s.payload
 	payload.Clear()
 	let numExplicit = maxSym
-	payload.Push((127 + numExplicit) as U8)
-	i = 0
-	for i < numExplicit {
-		let hi = weights[i]
-		let lo = if i + 1 < numExplicit {
-			weights[i + 1]
-		} else {
-			0
+	if maxSym > 128 {
+		if !TryWriteFseHuffmanWeights(weights, numExplicit, payload) {
+			return .(false, [], false)
 		}
-		payload.Push((((hi & 0x0F) << 4) | (lo & 0x0F)) as U8)
-		i += 2
+	} else {
+		payload.Push((127 + numExplicit) as U8)
+		i = 0
+		for i < numExplicit {
+			let hi = weights[i]
+			let lo = if i + 1 < numExplicit {
+				weights[i + 1]
+			} else {
+				0
+			}
+			payload.Push((((hi & 0x0F) << 4) | (lo & 0x0F)) as U8)
+			i += 2
+		}
 	}
 
 	// Encode streams: single stream if n < 1024, 4 streams if n >= 1024
@@ -227,7 +325,7 @@ fun EncodeHuffmanWithFreqs(
 	.(true, payload, true)
 }
 
-/// Attempts to Huffman-encode `literals` using RFC 8878 direct weights (when max byte <= 128),
+/// Attempts to Huffman-encode `literals` (direct weights for `maxSym <= 128`, FSE weights for `maxSym <= 255`),
 /// reusing scratch buffers in `s`. The returned payload aliases `s.payload` until the next call.
 fun TryEncodeHuffmanLiteralsInto(literals: List[U8], s: HuffScratch) -> struct(Bool, List[U8], Bool) {
 	if literals.Len() < 32 {
@@ -237,14 +335,13 @@ fun TryEncodeHuffmanLiteralsInto(literals: List[U8], s: HuffScratch) -> struct(B
 	let stats = CountLiteralFreqs(literals, var freqs)
 	let distinct = stats.0
 	let maxSym = stats.1
-	// Direct representation supports weights for symbols 0..127 plus 1 implicit symbol (maxSym <= 128)
-	if distinct < 2 || maxSym > 128 || maxSym == 0 {
+	if distinct < 2 || maxSym > 255 || maxSym == 0 {
 		return .(false, [], false)
 	}
 	EncodeHuffmanWithFreqs(literals, freqs, maxSym, s)
 }
 
-/// Attempts to Huffman-encode `literals` using RFC 8878 direct weights (when max byte <= 128).
+/// Attempts to Huffman-encode `literals` (direct or FSE-compressed weights).
 /// Returns `(true, headerAndStreamsPayload, isFourStream)` if strictly smaller than raw literals,
 /// otherwise `(false, [], false)`.
 fun TryEncodeHuffmanLiterals(literals: List[U8]) -> struct(Bool, List[U8], Bool) {
@@ -256,7 +353,7 @@ fun TryEncodeHuffmanLiterals(literals: List[U8]) -> struct(Bool, List[U8], Bool)
 	let stats = CountLiteralFreqs(literals, var freqs)
 	let distinct = stats.0
 	let maxSym = stats.1
-	if distinct < 2 || maxSym > 128 || maxSym == 0 {
+	if distinct < 2 || maxSym > 255 || maxSym == 0 {
 		return .(false, [], false)
 	}
 	let symCap = maxSym + 1

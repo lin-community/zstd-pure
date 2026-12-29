@@ -162,7 +162,7 @@ def StreamDecoder {
 						}
 						let blockStart = self.pos + 3
 						_ = try self.state.DecodeCompressedBlock(
-							self.buf,
+							self.buf.AsSlice(),
 							blockStart,
 							blockStart + blockSize,
 							self.frameStartOut,
@@ -183,7 +183,7 @@ def StreamDecoder {
 				if self.pos >= self.buf.Len() {
 					return .Ok(.())
 				}
-				let info = match InspectFrameAt(self.buf, self.pos) {
+				let info = match InspectFrameAt(self.buf.AsSlice(), self.pos) {
 					.Ok(inf) => inf
 					.Err(e) => {
 						match e {

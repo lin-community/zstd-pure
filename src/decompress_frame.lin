@@ -1,3 +1,476 @@
+const SEQ_ERR_EOF: I64 = -1
+const SEQ_ERR_LIT_OOB: I64 = -2
+const SEQ_ERR_BLOCK_SIZE: I64 = -3
+const SEQ_ERR_LIMIT: I64 = -4
+const SEQ_ERR_OFFSET: I64 = -5
+const SEQ_ERR_TRAILING: I64 = -6
+
+struct SeqFastResult {
+	status: I64
+	outLen: I64
+	litPos: I64
+	rep1: I64
+	rep2: I64
+	rep3: I64
+	errVal: I64
+}
+
+@NoGC
+@Unsafe
+@Inline
+fun ZstdCopyLiteralsFast(dst: *U8, outLen: I64, litPtr: *U8, litPos: I64, litLen: I64, outCap: I64, litTotal: I64) {
+	if litLen <= 0 {
+		return
+	}
+	if litLen <= 16 && litPos + 16 <= litTotal && outLen + 16 <= outCap {
+		simd.U8x16.Load(litPtr + litPos).Store(dst + outLen)
+		return
+	}
+	var c: I64 = 0
+	for c + 16 <= litLen {
+		simd.U8x16.Load(litPtr + litPos + c).Store(dst + outLen + c)
+		c += 16
+	}
+	if c + 8 <= litLen {
+		ZstdWriteU64Ptr(dst + outLen + c, ZstdReadU64LEPtr(litPtr + litPos + c))
+		c += 8
+	}
+	for c < litLen {
+		dst[outLen + c] = litPtr[litPos + c]
+		c += 1
+	}
+}
+
+@NoGC
+@Unsafe
+@Inline
+fun ZstdCopyMatchFast(dst: *U8, outLen: I64, offset: I64, matchLen: I64, outCap: I64) {
+	let srcBase = outLen - offset
+	if offset >= 16 {
+		if outLen + matchLen + 16 <= outCap {
+			var c: I64 = 0
+			for c < matchLen {
+				simd.U8x16.Load(dst + srcBase + c).Store(dst + outLen + c)
+				c += 16
+			}
+		} else {
+			var c: I64 = 0
+			for c + 16 <= matchLen {
+				simd.U8x16.Load(dst + srcBase + c).Store(dst + outLen + c)
+				c += 16
+			}
+			if c + 8 <= matchLen {
+				ZstdWriteU64Ptr(dst + outLen + c, ZstdReadU64LEPtr(dst + srcBase + c))
+				c += 8
+			}
+			for c < matchLen {
+				dst[outLen + c] = dst[srcBase + c]
+				c += 1
+			}
+		}
+	} else if offset >= 8 {
+		if outLen + matchLen + 8 <= outCap {
+			var c: I64 = 0
+			for c < matchLen {
+				ZstdWriteU64Ptr(dst + outLen + c, ZstdReadU64LEPtr(dst + srcBase + c))
+				c += 8
+			}
+		} else {
+			var c: I64 = 0
+			for c + 8 <= matchLen {
+				ZstdWriteU64Ptr(dst + outLen + c, ZstdReadU64LEPtr(dst + srcBase + c))
+				c += 8
+			}
+			for c < matchLen {
+				dst[outLen + c] = dst[srcBase + c]
+				c += 1
+			}
+		}
+	} else if offset == 1 {
+		let b = dst[srcBase]
+		if matchLen >= 256 {
+			mem.Set(dst + outLen, b, matchLen)
+		} else if outLen + matchLen + 16 <= outCap {
+			let v = simd.U8x16.Splat(b)
+			var c: I64 = 0
+			for c < matchLen {
+				v.Store(dst + outLen + c)
+				c += 16
+			}
+		} else {
+			var c: I64 = 0
+			for c < matchLen {
+				dst[outLen + c] = b
+				c += 1
+			}
+		}
+	} else {
+		var c: I64 = 0
+		for c < matchLen {
+			dst[outLen + c] = dst[srcBase + c]
+			c += 1
+		}
+	}
+}
+
+@NoGC
+@Unsafe
+fun ExecuteSequencesFastKernel(
+	dataPtr: *U8,
+	pStart: I64,
+	blockEnd: I64,
+	numSeq: I64,
+	litPtr: *U8,
+	litTotal: I64,
+	outPtr: *U8,
+	outStart: I64,
+	outCap: I64,
+	blockStartOut: I64,
+	frameStartOut: I64,
+	windowSize: I64,
+	maxBlockSize: I64,
+	maxOutputBytes: I64,
+	rep1In: I64,
+	rep2In: I64,
+	rep3In: I64,
+	llAccLog: I64,
+	ofAccLog: I64,
+	mlAccLog: I64,
+	llSyms: *I64,
+	llNbs: *I64,
+	llBases: *I64,
+	ofSyms: *I64,
+	ofNbs: *I64,
+	ofBases: *I64,
+	mlSyms: *I64,
+	mlNbs: *I64,
+	mlBases: *I64,
+	llBaseTbl: *I64,
+	llExtraTbl: *I64,
+	mlBaseTbl: *I64,
+	mlExtraTbl: *I64,
+) -> SeqFastResult {
+	let lastByte = dataPtr[blockEnd - 1] as I64
+	let topBit = HighBit(lastByte)
+	var nextByte = blockEnd - 1
+	var bitBuf: U64 = (lastByte & (1 << topBit) - 1) as U64
+	var bufBits: I64 = topBit
+
+	var outLen = outStart
+	var litPos: I64 = 0
+	var rep1 = rep1In
+	var rep2 = rep2In
+	var rep3 = rep3In
+
+	// Initial refill
+	for bufBits <= 48 && nextByte > pStart {
+		nextByte -= 1
+		bitBuf = (bitBuf << 8u64) | (dataPtr[nextByte] as U64)
+		bufBits += 8
+	}
+
+	let initBits = llAccLog + ofAccLog + mlAccLog
+	if bufBits < initBits {
+		return SeqFastResult{
+			status: SEQ_ERR_EOF
+			outLen: outLen
+			litPos: litPos
+			rep1: rep1
+			rep2: rep2
+			rep3: rep3
+			errVal: 0
+		}
+	}
+	var llState: I64 = 0
+	if llAccLog > 0 {
+		bufBits -= llAccLog
+		llState = ((bitBuf >> (bufBits as U64)) & ((1 as U64) << (llAccLog as U64)) - 1u64) as I64
+	}
+	var ofState: I64 = 0
+	if ofAccLog > 0 {
+		bufBits -= ofAccLog
+		ofState = ((bitBuf >> (bufBits as U64)) & ((1 as U64) << (ofAccLog as U64)) - 1u64) as I64
+	}
+	var mlState: I64 = 0
+	if mlAccLog > 0 {
+		bufBits -= mlAccLog
+		mlState = ((bitBuf >> (bufBits as U64)) & ((1 as U64) << (mlAccLog as U64)) - 1u64) as I64
+	}
+
+	var seqIdx: I64 = 0
+	for seqIdx < numSeq {
+		let llCode = llSyms[llState]
+		let ofCode = ofSyms[ofState]
+		let mlCode = mlSyms[mlState]
+
+		// Refill for OF extra bits (up to 31 bits)
+		if bufBits < ofCode {
+			if nextByte >= pStart + 4 && bufBits <= 32 {
+				let w = ((dataPtr[nextByte - 1] as U64) << 24u64) |
+					((dataPtr[nextByte - 2] as U64) << 16u64) |
+					((dataPtr[nextByte - 3] as U64) << 8u64) | (dataPtr[nextByte - 4] as U64)
+				bitBuf = (bitBuf << 32u64) | w
+				nextByte -= 4
+				bufBits += 32
+			} else {
+				for bufBits <= 48 && nextByte > pStart {
+					nextByte -= 1
+					bitBuf = (bitBuf << 8u64) | (dataPtr[nextByte] as U64)
+					bufBits += 8
+				}
+			}
+			if bufBits < ofCode {
+				return SeqFastResult{
+					status: SEQ_ERR_EOF
+					outLen: outLen
+					litPos: litPos
+					rep1: rep1
+					rep2: rep2
+					rep3: rep3
+					errVal: 0
+				}
+			}
+		}
+		var ofBitsVal: I64 = 0
+		if ofCode > 0 {
+			bufBits -= ofCode
+			ofBitsVal = ((bitBuf >> (bufBits as U64)) & ((1 as U64) << (ofCode as U64)) - 1u64) as I64
+		}
+		let offsetVal = (1 << ofCode) + ofBitsVal
+
+		// Refill for ML extra (up to 16) + LL extra (up to 16)
+		let mlEx = mlExtraTbl[mlCode]
+		let llEx = llExtraTbl[llCode]
+		let exNeed = mlEx + llEx
+		if bufBits < exNeed {
+			if nextByte >= pStart + 4 && bufBits <= 32 {
+				let w = ((dataPtr[nextByte - 1] as U64) << 24u64) |
+					((dataPtr[nextByte - 2] as U64) << 16u64) |
+					((dataPtr[nextByte - 3] as U64) << 8u64) | (dataPtr[nextByte - 4] as U64)
+				bitBuf = (bitBuf << 32u64) | w
+				nextByte -= 4
+				bufBits += 32
+			} else {
+				for bufBits <= 48 && nextByte > pStart {
+					nextByte -= 1
+					bitBuf = (bitBuf << 8u64) | (dataPtr[nextByte] as U64)
+					bufBits += 8
+				}
+			}
+			if bufBits < exNeed {
+				return SeqFastResult{
+					status: SEQ_ERR_EOF
+					outLen: outLen
+					litPos: litPos
+					rep1: rep1
+					rep2: rep2
+					rep3: rep3
+					errVal: 0
+				}
+			}
+		}
+		var mlBitsVal: I64 = 0
+		if mlEx > 0 {
+			bufBits -= mlEx
+			mlBitsVal = ((bitBuf >> (bufBits as U64)) & ((1 as U64) << (mlEx as U64)) - 1u64) as I64
+		}
+		let matchLen = mlBaseTbl[mlCode] + mlBitsVal
+
+		var llBitsVal: I64 = 0
+		if llEx > 0 {
+			bufBits -= llEx
+			llBitsVal = ((bitBuf >> (bufBits as U64)) & ((1 as U64) << (llEx as U64)) - 1u64) as I64
+		}
+		let litLen = llBaseTbl[llCode] + llBitsVal
+
+		// Update FSE states for next sequence (RFC 8878 order: LL, ML, OF)
+		if seqIdx + 1 < numSeq {
+			let llNb = llNbs[llState]
+			let mlNb = mlNbs[mlState]
+			let ofNb = ofNbs[ofState]
+			let stNeed = llNb + mlNb + ofNb
+			if bufBits < stNeed {
+				if nextByte >= pStart + 4 && bufBits <= 32 {
+					let w = ((dataPtr[nextByte - 1] as U64) << 24u64) |
+						((dataPtr[nextByte - 2] as U64) << 16u64) |
+						((dataPtr[nextByte - 3] as U64) << 8u64) | (dataPtr[nextByte - 4] as U64)
+					bitBuf = (bitBuf << 32u64) | w
+					nextByte -= 4
+					bufBits += 32
+				} else {
+					for bufBits <= 48 && nextByte > pStart {
+						nextByte -= 1
+						bitBuf = (bitBuf << 8u64) | (dataPtr[nextByte] as U64)
+						bufBits += 8
+					}
+				}
+				if bufBits < stNeed {
+					return SeqFastResult{
+						status: SEQ_ERR_EOF
+						outLen: outLen
+						litPos: litPos
+						rep1: rep1
+						rep2: rep2
+						rep3: rep3
+						errVal: 0
+					}
+				}
+			}
+			var llUpd: I64 = 0
+			if llNb > 0 {
+				bufBits -= llNb
+				llUpd = ((bitBuf >> (bufBits as U64)) & ((1 as U64) << (llNb as U64)) - 1u64) as I64
+			}
+			llState = llBases[llState] + llUpd
+
+			var mlUpd: I64 = 0
+			if mlNb > 0 {
+				bufBits -= mlNb
+				mlUpd = ((bitBuf >> (bufBits as U64)) & ((1 as U64) << (mlNb as U64)) - 1u64) as I64
+			}
+			mlState = mlBases[mlState] + mlUpd
+
+			var ofUpd: I64 = 0
+			if ofNb > 0 {
+				bufBits -= ofNb
+				ofUpd = ((bitBuf >> (bufBits as U64)) & ((1 as U64) << (ofNb as U64)) - 1u64) as I64
+			}
+			ofState = ofBases[ofState] + ofUpd
+		}
+
+		// Bounds & limit checks
+		if litPos + litLen > litTotal {
+			return SeqFastResult{
+				status: SEQ_ERR_LIT_OOB
+				outLen: outLen
+				litPos: litPos
+				rep1: rep1
+				rep2: rep2
+				rep3: rep3
+				errVal: litLen
+			}
+		}
+		let addLen = litLen + matchLen
+		let newBlockLen = outLen - blockStartOut + addLen
+		if newBlockLen > maxBlockSize {
+			return SeqFastResult{
+				status: SEQ_ERR_BLOCK_SIZE
+				outLen: outLen
+				litPos: litPos
+				rep1: rep1
+				rep2: rep2
+				rep3: rep3
+				errVal: newBlockLen
+			}
+		}
+		if addLen > maxOutputBytes - outLen {
+			return SeqFastResult{
+				status: SEQ_ERR_LIMIT
+				outLen: outLen
+				litPos: litPos
+				rep1: rep1
+				rep2: rep2
+				rep3: rep3
+				errVal: outLen + addLen
+			}
+		}
+
+		// Copy literals
+		ZstdCopyLiteralsFast(outPtr, outLen, litPtr, litPos, litLen, outCap, litTotal)
+		outLen += litLen
+		litPos += litLen
+
+		// Resolve repeat offset (RFC 8878 §3.1.1.5)
+		var offset: I64 = 0
+		if offsetVal > 3 {
+			offset = offsetVal - 3
+			rep3 = rep2
+			rep2 = rep1
+			rep1 = offset
+		} else if litLen > 0 {
+			if offsetVal == 1 {
+				offset = rep1
+			} else if offsetVal == 2 {
+				offset = rep2
+				rep2 = rep1
+				rep1 = offset
+			} else {
+				offset = rep3
+				rep3 = rep2
+				rep2 = rep1
+				rep1 = offset
+			}
+		} else {
+			if offsetVal == 1 {
+				offset = rep2
+				rep2 = rep1
+				rep1 = offset
+			} else if offsetVal == 2 {
+				offset = rep3
+				rep3 = rep2
+				rep2 = rep1
+				rep1 = offset
+			} else {
+				offset = rep1 - 1
+				if offset <= 0 {
+					return SeqFastResult{
+						status: SEQ_ERR_OFFSET
+						outLen: outLen
+						litPos: litPos
+						rep1: rep1
+						rep2: rep2
+						rep3: rep3
+						errVal: offset
+					}
+				}
+				rep3 = rep2
+				rep2 = rep1
+				rep1 = offset
+			}
+		}
+
+		let frameAvail = outLen - frameStartOut
+		if offset <= 0 || offset > frameAvail || offset > windowSize {
+			return SeqFastResult{
+				status: SEQ_ERR_OFFSET
+				outLen: outLen
+				litPos: litPos
+				rep1: rep1
+				rep2: rep2
+				rep3: rep3
+				errVal: offset
+			}
+		}
+
+		ZstdCopyMatchFast(outPtr, outLen, offset, matchLen, outCap)
+		outLen += matchLen
+		seqIdx += 1
+	}
+
+	let remBits = bufBits + (nextByte - pStart) * 8
+	if remBits != 0 {
+		return SeqFastResult{
+			status: SEQ_ERR_TRAILING
+			outLen: outLen
+			litPos: litPos
+			rep1: rep1
+			rep2: rep2
+			rep3: rep3
+			errVal: remBits
+		}
+	}
+
+	SeqFastResult{
+		status: 0
+		outLen: outLen
+		litPos: litPos
+		rep1: rep1
+		rep2: rep2
+		rep3: rep3
+		errVal: 0
+	}
+}
+
 /// Decodes the literals section at `data[start..blockEnd]` into `self.litBuf`.
 /// Validates `regenSize` against both `maxBlockSize` and `maxOutputBytes - outputLen`
 /// before reserving or expanding memory. Returns `nextPos`.
@@ -20,7 +493,7 @@ def FrameDecoderState {
 
 	fun DecodeLiteralsSection(
 		var self,
-		data: List[U8],
+		data: Slice[U8],
 		start: I64,
 		blockEnd: I64,
 		maxBlockSize: I64,
@@ -68,7 +541,7 @@ def FrameDecoderState {
 				if p + regenSize > blockEnd {
 					return .Err(.UnexpectedEof("raw literals payload"))
 				}
-				AppendSlice(self.litBuf, data, p, regenSize)
+				AppendSliceBytes(self.litBuf, data, p, regenSize)
 				return .Ok(p + regenSize)
 			} else {
 				if p + 1 > blockEnd {
@@ -157,7 +630,7 @@ def FrameDecoderState {
 
 	fun LoadSequenceTables(
 		var self,
-		data: List[U8],
+		data: Slice[U8],
 		pIn: I64,
 		blockEnd: I64,
 		llMode: I64,
@@ -256,10 +729,10 @@ def FrameDecoderState {
 		.Ok(offset)
 	}
 
-	/// Decodes the sequence bitstream and executes all sequences, returning the final literal cursor.
+	/// Decodes the sequence bitstream and executes all sequences using a pinned `@NoGC` fast kernel.
 	fun ExecuteSequences(
 		var self,
-		data: List[U8],
+		data: Slice[U8],
 		p: I64,
 		blockEnd: I64,
 		numSeq: I64,
@@ -271,87 +744,131 @@ def FrameDecoderState {
 		maxOutputBytes: I64,
 		output: List[U8],
 	) -> I64 ! ZstdError {
+		if blockEnd <= p {
+			return .Err(.UnexpectedEof("empty backward bitstream"))
+		}
+		if data[blockEnd - 1] == 0u8 {
+			return .Err(.CorruptSequences("backward bitstream missing sentinel bit"))
+		}
+
+		// Reserve space for at most one Zstd block (<= 128 KiB, strictly clamped by maxOutputBytes - output.Len()).
+		let outStart = output.Len()
+		let remBudget = maxOutputBytes - outStart
+		let reserveWant = if maxBlockSize < remBudget {
+			maxBlockSize
+		} else {
+			remBudget
+		}
+		if reserveWant > 0 && output.Cap() - outStart < reserveWant {
+			output.Reserve(reserveWant)
+		}
+
 		let llBase = LlBaseTable()
 		let llExtra = LlExtraBitsTable()
 		let mlBase = MlBaseTable()
 		let mlExtra = MlExtraBitsTable()
+		let llSyms = self.llTable.symbols
+		let llNbs = self.llTable.numBits
+		let llBases = self.llTable.baseline
+		let ofSyms = self.ofTable.symbols
+		let ofNbs = self.ofTable.numBits
+		let ofBases = self.ofTable.baseline
+		let mlSyms = self.mlTable.symbols
+		let mlNbs = self.mlTable.numBits
+		let mlBases = self.mlTable.baseline
 
-		var br = try BackwardBitReader.New(data, p, blockEnd)
-		var llState = try br.ReadBits(self.llTable.accuracyLog)
-		var ofState = try br.ReadBits(self.ofTable.accuracyLog)
-		var mlState = try br.ReadBits(self.mlTable.accuracyLog)
-
-		var litPos: I64 = 0
-		var seqIdx: I64 = 0
-		for seqIdx < numSeq {
-			let llCode = self.llTable.symbols[llState]
-			let ofCode = self.ofTable.symbols[ofState]
-			let mlCode = self.mlTable.symbols[mlState]
-
-			// Extra bits read order per RFC 8878 §3.1.1.3.2.1: Offset, Match_Length, Literals_Length
-			let ofBitsVal = try br.ReadBits(ofCode)
-			let offsetVal = (1 << ofCode) + ofBitsVal
-
-			let mlBitsVal = try br.ReadBits(mlExtra[mlCode])
-			let matchLen = mlBase[mlCode] + mlBitsVal
-
-			let llBitsVal = try br.ReadBits(llExtra[llCode])
-			let litLen = llBase[llCode] + llBitsVal
-
-			// Update FSE states for next sequence in RFC 8878 order: LL, ML, OF
-			if seqIdx + 1 < numSeq {
-				let llNb = self.llTable.numBits[llState]
-				let llUpd = try br.ReadBits(llNb)
-				llState = self.llTable.baseline[llState] + llUpd
-
-				let mlNb = self.mlTable.numBits[mlState]
-				let mlUpd = try br.ReadBits(mlNb)
-				mlState = self.mlTable.baseline[mlState] + mlUpd
-
-				let ofNb = self.ofTable.numBits[ofState]
-				let ofUpd = try br.ReadBits(ofNb)
-				ofState = self.ofTable.baseline[ofState] + ofUpd
-			}
-
-			// Check literals bounds and output limits
-			if litPos + litLen > literals.Len() {
-				return .Err(.CorruptSequences("literals length ${litLen} exceeds remaining literals"))
-			}
-			let addLen = litLen + matchLen
-			let newBlockLen = output.Len() - blockStartOut + addLen
-			if newBlockLen > maxBlockSize {
-				return .Err(.BlockSizeExceeded(newBlockLen))
-			}
-			if addLen > maxOutputBytes - output.Len() {
-				return .Err(.OutputLimitExceeded(output.Len() + addLen, maxOutputBytes))
-			}
-
-			// Copy literals
-			AppendSlice(output, literals, litPos, litLen)
-			litPos += litLen
-
-			let offset = try self.ResolveRepeatOffset(offsetVal, litLen)
-			let frameAvail = output.Len() - frameStartOut
-			if offset <= 0 || offset > frameAvail || offset > windowSize {
-				return .Err(.InvalidOffset(offset))
-			}
-
-			// Copy match bytes (8-byte chunks when offset >= 8; byte loop preserves overlapping copies)
-			CopyMatchBytes(output, offset, matchLen)
-
-			seqIdx += 1
+		let dummyU8: Slice[U8] = [0u8]
+		let litSl = if literals.Len() > 0 {
+			literals.AsSlice()
+		} else {
+			dummyU8
+		}
+		let outCap = output.Cap()
+		if outStart == 0 && outCap > 0 {
+			// SAFETY: outCap >= 1 so output.AsPtr() is non-null; restored to res.outLen right after fixed.
+			unsafe output.SetLen(1)
 		}
 
-		if br.BitsRemaining() != 0 {
-			return .Err(.CorruptSequences("sequence bitstream has ${br.BitsRemaining()} trailing bits"))
+		var res = SeqFastResult{
+			status: 0
+			outLen: outStart
+			litPos: 0
+			rep1: self.rep1
+			rep2: self.rep2
+			rep3: self.rep3
+			errVal: 0
 		}
-		.Ok(litPos)
+		fixed (data, litSl, output, llBase, llExtra, mlBase, mlExtra, llSyms, llNbs, llBases, ofSyms, ofNbs, ofBases, mlSyms, mlNbs, mlBases) {
+			unsafe {
+				res = ExecuteSequencesFastKernel(
+					data.AsPtr(),
+					p,
+					blockEnd,
+					numSeq,
+					litSl.AsPtr(),
+					literals.Len(),
+					output.AsPtr(),
+					outStart,
+					outCap,
+					blockStartOut,
+					frameStartOut,
+					windowSize,
+					maxBlockSize,
+					maxOutputBytes,
+					self.rep1,
+					self.rep2,
+					self.rep3,
+					self.llTable.accuracyLog,
+					self.ofTable.accuracyLog,
+					self.mlTable.accuracyLog,
+					llSyms.AsPtr(),
+					llNbs.AsPtr(),
+					llBases.AsPtr(),
+					ofSyms.AsPtr(),
+					ofNbs.AsPtr(),
+					ofBases.AsPtr(),
+					mlSyms.AsPtr(),
+					mlNbs.AsPtr(),
+					mlBases.AsPtr(),
+					llBase.AsPtr(),
+					llExtra.AsPtr(),
+					mlBase.AsPtr(),
+					mlExtra.AsPtr(),
+				)
+			}
+		}
+
+		// SAFETY: res.outLen <= outCap and all bytes in 0..res.outLen are initialized.
+		unsafe output.SetLen(res.outLen)
+		self.rep1 = res.rep1
+		self.rep2 = res.rep2
+		self.rep3 = res.rep3
+
+		if res.status == 0 {
+			return .Ok(res.litPos)
+		}
+		if res.status == SEQ_ERR_EOF {
+			return .Err(.UnexpectedEof("backward bitstream"))
+		}
+		if res.status == SEQ_ERR_LIT_OOB {
+			return .Err(.CorruptSequences("literals length exceeds remaining literals"))
+		}
+		if res.status == SEQ_ERR_BLOCK_SIZE {
+			return .Err(.BlockSizeExceeded(res.errVal))
+		}
+		if res.status == SEQ_ERR_LIMIT {
+			return .Err(.OutputLimitExceeded(res.errVal, maxOutputBytes))
+		}
+		if res.status == SEQ_ERR_OFFSET {
+			return .Err(.InvalidOffset(res.errVal))
+		}
+		.Err(.CorruptSequences("sequence bitstream has trailing bits"))
 	}
 
 	/// Decodes and executes a compressed block `data[blockStart..blockEnd]`, appending to `output`.
 	fun DecodeCompressedBlock(
 		var self,
-		data: List[U8],
+		data: Slice[U8],
 		blockStart: I64,
 		blockEnd: I64,
 		frameStartOut: I64,
@@ -435,9 +952,8 @@ def FrameDecoderState {
 	}
 }
 
-/// Decompresses an RFC 8878 Zstandard stream (including concatenated and skippable frames)
-/// with a strict upper bound of `maxOutputBytes` uncompressed bytes.
-pub fun DecompressWithLimit(data: List[U8], maxOutputBytes: I64) -> List[U8] ! ZstdError {
+/// Zero-copy slice decompression with strict `maxOutputBytes` bound.
+fun DecompressSliceWithLimit(data: Slice[U8], maxOutputBytes: I64) -> List[U8] ! ZstdError {
 	if data.Len() == 0 {
 		return .Err(.UnexpectedEof("empty input stream"))
 	}
@@ -481,6 +997,14 @@ pub fun DecompressWithLimit(data: List[U8], maxOutputBytes: I64) -> List[U8] ! Z
 				if info.windowSize > MAX_WINDOW_SIZE {
 					return .Err(.WindowSizeTooLarge(info.windowSize))
 				}
+				if info.hasContentSize && info.contentSize > 0 && output.Cap() - output.Len() < info.contentSize {
+					let reserveN = if info.contentSize <= 16_777_216 {
+						info.contentSize
+					} else {
+						16_777_216
+					}
+					output.Reserve(reserveN)
+				}
 
 				let frameStartOut = output.Len()
 				let maxBlockSize = if info.windowSize < MAX_BLOCK_SIZE {
@@ -496,7 +1020,7 @@ pub fun DecompressWithLimit(data: List[U8], maxOutputBytes: I64) -> List[U8] ! Z
 					if pos + 3 > data.Len() {
 						return .Err(.UnexpectedEof("block header"))
 					}
-					let bh = ReadLeU24(data, pos)
+					let bh = ReadLeU24Slice(data, pos)
 					pos += 3
 					lastBlock = (bh & 1) != 0
 					let blockType = (bh >> 1) & 3
@@ -513,7 +1037,7 @@ pub fun DecompressWithLimit(data: List[U8], maxOutputBytes: I64) -> List[U8] ! Z
 						if blockSize > maxOutputBytes - output.Len() {
 							return .Err(.OutputLimitExceeded(output.Len() + blockSize, maxOutputBytes))
 						}
-						AppendSlice(output, data, pos, blockSize)
+						AppendSliceBytes(output, data, pos, blockSize)
 						pos += blockSize
 					} else if blockType == 1 {
 						// RLE_Block
@@ -562,7 +1086,7 @@ pub fun DecompressWithLimit(data: List[U8], maxOutputBytes: I64) -> List[U8] ! Z
 					if pos + 4 > data.Len() {
 						return .Err(.UnexpectedEof("frame content checksum"))
 					}
-					let expectedCsum = ReadLeU32(data, pos)
+					let expectedCsum = ReadLeU32Slice(data, pos)
 					pos += 4
 					let actualCsum = ContentChecksumRange(output, frameStartOut, output.Len())
 					if actualCsum != expectedCsum {
@@ -574,6 +1098,23 @@ pub fun DecompressWithLimit(data: List[U8], maxOutputBytes: I64) -> List[U8] ! Z
 	}
 
 	.Ok(output)
+}
+
+/// Decompresses an RFC 8878 Zstandard stream (including concatenated and skippable frames)
+/// with a strict upper bound of `maxOutputBytes` uncompressed bytes.
+pub fun DecompressWithLimit(data: List[U8], maxOutputBytes: I64) -> List[U8] ! ZstdError {
+	DecompressSliceWithLimit(data.AsSlice(), maxOutputBytes)
+}
+
+/// Zero-copy slice entry point: decompresses an RFC 8878 Zstandard byte slice using `DEFAULT_MAX_OUTPUT_BYTES`.
+pub fun DecompressSlice(data: Slice[U8]) -> List[U8] ! ZstdError {
+	DecompressSliceWithLimit(data, DEFAULT_MAX_OUTPUT_BYTES)
+}
+
+/// Zero-copy slice entry point: decompresses an RFC 8878 Zstandard byte slice, failing closed before
+/// allocating unbounded memory if total output exceeds `maxOutputBytes`.
+pub fun DecompressSliceBounded(data: Slice[U8], maxOutputBytes: I64) -> List[U8] ! ZstdError {
+	DecompressSliceWithLimit(data, maxOutputBytes)
 }
 
 /// Decompresses an RFC 8878 Zstandard stream with a strict upper bound of `maxOutputBytes`
