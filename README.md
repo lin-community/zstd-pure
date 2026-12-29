@@ -1,6 +1,8 @@
 # zstd-pure
 
-Pure-Lin RFC 8878 Zstandard (`zstd`) compression and decompression library with built-in XXH64 content checksum support for the [Lin](https://github.com/linlang-dev/lin) programming language.
+English | [简体中文](README.zh-CN.md)
+
+Pure-Lin RFC 8878 Zstandard (`zstd`) compression and decompression library with built-in XXH64 content checksum support for the [Lin](https://github.com/linlang-dev/lin) programming language (`>=0.22.0`).
 
 Zero external dependencies, zero FFI (`[pure]`), cross-target compatible (`native` & `wasm32-wasi`), and byte-for-byte interoperable with reference `libzstd` / Python `compression.zstd`.
 
@@ -14,18 +16,19 @@ Zero external dependencies, zero FFI (`[pure]`), cross-target compatible (`nativ
   - All 3 block types: `Raw_Block`, `RLE_Block`, and `Compressed_Block`.
   - All 4 literals block types: `Raw_Literals_Block`, `RLE_Literals_Block`, `Compressed_Literals_Block` (single-stream and 4-stream canonical Huffman with both direct 4-bit weights and 2-state FSE-compressed weights), and `Treeless_Literals_Block`.
   - Full FSE (Finite State Entropy) sequence decoding for Literals Length (LL), Match Length (ML), and Offset (OF) supporting Predefined, RLE, FSE-compressed custom tables, and Repeat modes, exact RFC 8878 §3.1.1.5 repeat-offset updates (`1, 4, 8`), overlapping match copies, and strict output-size limits (`DecompressWithLimit`).
+- **Reusable Contexts (`Compressor`, `Decompressor`)**: `Compressor.New()` with `CompressInto` / `Compress` reuses hash tables and sequence buffers across calls, and `Decompressor.New()` / `WithLimit(maxOutputBytes)` / `Decompress` provide reusable decompression.
 - **Full RFC 8878 Compressor (`Compress`, `CompressLevel`, `CompressWithOptions`, `CompressString`)**:
   - Emits RFC 8878 compliant frames with configurable compression level (`0..19`), optional XXH64 content checksum, and optional `Frame_Content_Size`. Note: `Compress` / `CompressOptions` defaults to `checksum = true` (unlike `zstd` CLI default of no checksum); pass `CompressOptions{ checksum: false }` for frames without the 4-byte trailing checksum.
-  - Automatic `RLE_Block` detection for constant blocks, `Raw_Block` fallback preventing expansion on incompressible blocks, and LZ77 hash-chain match finder with repeat-offset matching, lazy matching, RLE/direct-weight Huffman literals (1-stream & 4-stream), and Predefined/RLE FSE sequence encoding.
+  - Automatic `RLE_Block` detection for constant blocks, `Raw_Block` fallback with adaptive incompressible fast-skip heuristic (added in `0.2.3`) preventing expansion on incompressible blocks, and LZ77 hash-chain match finder with repeat-offset matching, lazy matching, RLE/direct-weight Huffman literals (1-stream & 4-stream), and Predefined/RLE FSE sequence encoding.
 - **Structured Diagnostics (`ZstdError`)**: Rich error variants for malformed magic, reserved bits/blocks, unsupported dictionaries, corrupt FSE/Huffman/sequence streams, invalid offsets, truncated input, content size mismatch, XXH64 checksum mismatch, and output limit exceeded.
 
 ## Installation
 
-Add `zstd-pure` to your `lin.toml` (using an identifier alias since the package name contains a hyphen):
+Requires **Lin `>=0.22.0`**. Add `zstd-pure` to your `lin.toml` (using an identifier alias since the package name contains a hyphen):
 
 ```toml
 [dependencies]
-zstd = { pkg = "lin-community/zstd-pure", version = "0.2.0" }
+zstd = { pkg = "lin-community/zstd-pure", version = "0.2.4" }
 ```
 
 ```bash
@@ -105,7 +108,7 @@ pub fun Main() -> I64 {
 
 ## Performance & Sharing Notes
 
-- **Lin 0.21.0 SIMD kernels**: `MatchLenAt`, `IsAllSameByte`, `EqualBytes`, `AppendRepeated`, and `CopyMatchBytes` dispatch to `core.simd.U8x32` (AVX2) / `core.simd.U8x16` (SSE4.2 / ARM64 ASIMD) gated via `core.cpu.Has(...)` with exact scalar fallbacks (`core.bits.TrailingZeros32` for first-mismatch offset); `AppendSlice` reserves once then appends through `List.AppendSlice` (self-append safe), and XXH64 / LZ77 match kernels / byte readers are `@NoGC`.
+- **SIMD & `@NoGC` kernels (`>=0.22.0`, `0.2.4`)**: `MatchLenAt`, `IsAllSameByte`, `EqualBytes`, `AppendRepeated`, and `CopyMatchBytes` dispatch to `core.simd.U8x32` (AVX2) / `core.simd.U8x16` (SSE4.2 / ARM64 ASIMD) gated via `core.cpu.Has(...)` with exact scalar fallbacks (`core.bits.TrailingZeros32` for first-mismatch offset); `AppendSlice` reserves once then appends through `List.AppendSlice` (self-append safe). `src/xxh64.lin` uses a `@NoGC` fixed-pointer kernel with unaligned `U64`/`U32` loads and overflow-free bounds checks.
 - **Zero-allocation tables**: predefined FSE norm vectors and LL/ML base+extra bit tables are `.rodata` `Slice[I64]` constants (no per-call `List` allocation).
 - **Shared byte helpers (SH-2/SH-10)**: `StringToBytes`/`BytesToString`/`EqualBytes` remain local duplicates of the workspace `bytes` package; migration is blocked because `lin-community/bytes` is not yet published in the offline registry and `path` dependencies are not allowed.
 
