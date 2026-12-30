@@ -99,6 +99,8 @@ fun IsAllSameByteSlice(data: Slice[U8], start: I64, end: I64) -> Bool {
 		let use32 = HasSimd32()
 		var i = start
 		fixed (data) {
+			// SAFETY: `start >= 0 && end <= data.Len()` is checked above and `data` is pinned by `fixed`;
+			// each SIMD/scalar loop enforces `i + 32 <= end`, `i + 16 <= end`, or `i < end`.
 			unsafe {
 				let p = data.AsPtr()
 				if use32 {

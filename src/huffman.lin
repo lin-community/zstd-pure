@@ -336,6 +336,7 @@ fun DecodeHuffmanStream(
 		}
 	}
 	if status != 0 {
+		// SAFETY: restores `out` length to `outStart <= out.Cap()`, discarding unvalidated partial writes.
 		unsafe out.SetLen(outStart)
 		if status == -2 {
 			return .Err(.CorruptLiterals("Huffman stream regenerated size mismatch"))

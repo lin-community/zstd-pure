@@ -15,6 +15,8 @@ fun IndexRleBlockBoundaryHashesSlice(
 	let hMask = hashMask as U32
 	let dataLen = data.Len()
 	fixed (data, head, prev) {
+		// SAFETY: `data`, `head`, and `prev` are pinned by `fixed`; `InsertHashPtr` checks `pos + 4 <= dataLen`
+		// and masks all hash-chain table accesses with `hMask` and `prevMask`.
 		unsafe {
 			let dp = data.AsPtr()
 			let hp = head.AsPtr()

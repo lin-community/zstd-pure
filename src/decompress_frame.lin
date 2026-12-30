@@ -799,6 +799,8 @@ def FrameDecoderState {
 			errVal: 0
 		}
 		fixed (data, litSl, output, llBase, llExtra, mlBase, mlExtra, llSyms, llNbs, llBases, ofSyms, ofNbs, ofBases, mlSyms, mlNbs, mlBases) {
+			// SAFETY: all buffers are pinned by `fixed`; `output` has `len >= 1` when `outCap > 0`, and
+			// `ExecuteSequencesFastKernel` strictly bounds reads/writes by `blockEnd`, `litLen`, and `outCap`.
 			unsafe {
 				res = ExecuteSequencesFastKernel(
 					data.AsPtr(),
