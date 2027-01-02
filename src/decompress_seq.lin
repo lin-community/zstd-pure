@@ -45,9 +45,8 @@ fun ZstdCopyLiteralsFast(dst: *U8, outLen: I64, litPtr: *U8, litPos: I64, litLen
 	}
 }
 
-// SAFETY: caller pins `dst` with `0 < offset <= outLen` and `outLen + matchLen <= outCap`;
-// 16-byte/8-byte copies require `offset >= width` so source and destination do not overlap, and
-// wild-copy overshoots are guarded by `outLen + matchLen + width <= outCap`.
+// SAFETY: caller pins `dst` with `0 < offset <= outLen`, `outLen + matchLen <= outCap`;
+// 16B/8B copies enforce `offset >= width` and wild-copy overshoot guards `outLen + matchLen + width <= outCap`.
 @NoGC
 @Unsafe
 @Inline
@@ -120,8 +119,7 @@ fun ZstdCopyMatchFast(dst: *U8, outLen: I64, offset: I64, matchLen: I64, outCap:
 	}
 }
 
-// SAFETY: caller pins all buffer and FSE/code-table pointers via `fixed`, with `pStart < blockEnd`,
-// `litPtr` covering `0..litTotal`, `outPtr` covering `0..outCap`, and valid FSE tables sized `1<<accLog`;
+// SAFETY: caller pins all data/literal/output/FSE pointers via `fixed` (`pStart < blockEnd`, valid sizes);
 // every literal, match, and bitstream read/write is explicitly bounds-checked before dereference.
 @NoGC
 @Unsafe

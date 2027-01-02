@@ -60,6 +60,10 @@ jobs:
         if: runner.os == 'Linux'
         run: lin test --no-cache --race -v .
 
+      - name: UBSAN tests
+        if: runner.os == 'Linux'
+        run: lin test --no-cache --ubsan -v .
+
       - name: Pure-Lin & file-size check
         if: runner.os == 'Linux'
         shell: bash

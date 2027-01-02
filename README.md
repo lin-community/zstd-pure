@@ -24,11 +24,11 @@ Zero external dependencies, zero FFI (`[pure]`), cross-target compatible (`nativ
 
 ## Installation
 
-Requires **Lin `>=0.22.0`**. Add `zstd-pure` to your `lin.toml` (using an identifier alias since the package name contains a hyphen):
+Requires **Lin `>=0.22.0`** (verified on **Lin `0.22.0`**). Add `zstd-pure` to your `lin.toml` (using an identifier alias since the package name contains a hyphen):
 
 ```toml
 [dependencies]
-zstd = { pkg = "lin-community/zstd-pure", version = "0.2.5" }
+zstd = { pkg = "lin-community/zstd-pure", version = "0.2.10" }
 ```
 
 ```bash
@@ -115,7 +115,31 @@ pub fun Main() -> I64 {
 
 ## Testing & Benchmarks
 
-`lin test --no-cache` runs unit tests, official libzstd golden decompression vectors, all compression levels 1..19 round-trips, streaming decoder boundary/multi-frame/reuse/error tests, and malformed-frame fuzz cases. `lin bench` runs the built-in compression/decompression/streaming/XXH64 benchmarks.
+```bash
+lin fmt --check .
+lin check --deny-warnings --include-tests .
+lin test --no-cache .
+lin test --no-cache --opt speed .
+lin test --no-cache --race .
+lin test --no-cache --ubsan .
+lin bench --opt speed --time 100ms --samples 3 .
+```
+
+`lin test --no-cache` runs unit tests, official `libzstd` golden decompression vectors, all compression levels `0..19` round-trips, streaming decoder boundary/multi-frame/reuse/error tests, decompression-bomb & malformed-frame security tests, and concurrent multi-worker parity tests.
+
+Measured on `aarch64-macos` with **Lin `0.22.0`** (`lin bench --opt speed --time 100ms --samples 3 .`, `v0.2.10`):
+
+| Benchmark | Median | Throughput | B/op | allocs/op |
+| --- | ---: | ---: | ---: | ---: |
+| `BenchCompressTiny_48B_L3` | 8.6 us | 5.9 MB/s | 3.6 KB | 23 |
+| `BenchCompressText_64KB_L3` | 106.4 us | 45.2 MB/s | 340.7 KB | 113 |
+| `BenchCompressText_64KB_L9` | 113.3 us | 42.5 MB/s | 340.7 KB | 113 |
+| `BenchCompressRandom_16KB_L3` | 193.9 us | 80.6 MB/s | 718.7 KB | 66 |
+| `BenchCompressReuse_64KB_L3` | 71.4 us | 67.4 MB/s | 34.1 KB | 55 |
+| `BenchDecompressText_64KB` | 20.3 us | 236.8 MB/s | 13.2 KB | 23 |
+| `BenchDecompressRandom_16KB` | 5.5 us | 2.75 GB/s | 32.1 KB | 3 |
+| `BenchDecompressStreamText_64KB` | 18.5 us | 260.0 MB/s | 18.5 KB | 26 |
+| `BenchXxh64_64KB` | 11.9 us | 5.15 GB/s | 0 B | 0 |
 
 ## License
 

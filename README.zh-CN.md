@@ -24,11 +24,11 @@
 
 ## 安装
 
-要求 **Lin `>=0.22.0`**。在 `lin.toml` 中添加 `zstd-pure`（包名含连字符，需使用标识符别名）：
+要求 **Lin `>=0.22.0`**（已在 **Lin `0.22.0`** 实测通过）。在 `lin.toml` 中添加 `zstd-pure`（包名含连字符，需使用标识符别名）：
 
 ```toml
 [dependencies]
-zstd = { pkg = "lin-community/zstd-pure", version = "0.2.5" }
+zstd = { pkg = "lin-community/zstd-pure", version = "0.2.10" }
 ```
 
 ```bash
@@ -113,11 +113,30 @@ pub fun Main() -> I64 {
 ## 测试与基准
 
 ```bash
-lin fmt --check . && lin check --deny-warnings . && lin test --no-cache -v .
-lin bench . --samples 5 --time 200ms
+lin fmt --check .
+lin check --deny-warnings --include-tests .
+lin test --no-cache .
+lin test --no-cache --opt speed .
+lin test --no-cache --race .
+lin test --no-cache --ubsan .
+lin bench --opt speed --time 100ms --samples 3 .
 ```
 
-`lin test --no-cache` 运行单元测试、官方 `libzstd` 黄金解压向量、1..19 全部压缩级别往返测试、流式解码边界/多帧/复用/错误测试以及畸形帧模糊用例。
+`lin test --no-cache` 运行单元测试、官方 `libzstd` 黄金解压向量、`0..19` 全部压缩级别往返测试、流式解码边界/多帧/复用/错误测试、解压炸弹与畸形帧安全测试以及并发多工作协程一致性测试。
+
+在 `aarch64-macos` 上使用 **Lin `0.22.0`** 实测（`lin bench --opt speed --time 100ms --samples 3 .`，`v0.2.10`）：
+
+| 基准项 | 中位数 | 吞吐 | B/op | allocs/op |
+| --- | ---: | ---: | ---: | ---: |
+| `BenchCompressTiny_48B_L3` | 8.6 us | 5.9 MB/s | 3.6 KB | 23 |
+| `BenchCompressText_64KB_L3` | 106.4 us | 45.2 MB/s | 340.7 KB | 113 |
+| `BenchCompressText_64KB_L9` | 113.3 us | 42.5 MB/s | 340.7 KB | 113 |
+| `BenchCompressRandom_16KB_L3` | 193.9 us | 80.6 MB/s | 718.7 KB | 66 |
+| `BenchCompressReuse_64KB_L3` | 71.4 us | 67.4 MB/s | 34.1 KB | 55 |
+| `BenchDecompressText_64KB` | 20.3 us | 236.8 MB/s | 13.2 KB | 23 |
+| `BenchDecompressRandom_16KB` | 5.5 us | 2.75 GB/s | 32.1 KB | 3 |
+| `BenchDecompressStreamText_64KB` | 18.5 us | 260.0 MB/s | 18.5 KB | 26 |
+| `BenchXxh64_64KB` | 11.9 us | 5.15 GB/s | 0 B | 0 |
 
 ## 许可证
 
