@@ -102,6 +102,7 @@ pub enum ZstdError {
 
 def ZstdError {
 	/// Formats this error as a human-readable diagnostic message.
+	@Cold
 	pub fun Message(self) -> String {
 		match self {
 			.UnexpectedEof(ctx) => "zstd: unexpected EOF while reading " + ctx
@@ -300,29 +301,33 @@ fun HexU32(v: U32) -> String {
 }
 
 @When(BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64 || BuildTarget.ARCH == .Wasm32) {
+	// SAFETY: caller guarantees `p` points to at least 4 readable bytes on a little-endian target.
 	@NoGC
 	@Unsafe
 	@Inline
 	fun ZstdReadU32LEPtr(p: *U8) -> U32 {
-		(p as *U32)[0]
+		mem.ReadUnaligned[U32](p as *U32)
 	}
 
+	// SAFETY: caller guarantees `p` points to at least 8 readable bytes on a little-endian target.
 	@NoGC
 	@Unsafe
 	@Inline
 	fun ZstdReadU64LEPtr(p: *U8) -> U64 {
-		(p as *U64)[0]
+		mem.ReadUnaligned[U64](p as *U64)
 	}
 
+	// SAFETY: caller guarantees `p` points to at least 8 writable bytes on a little-endian target.
 	@NoGC
 	@Unsafe
 	@Inline
 	fun ZstdWriteU64Ptr(p: *U8, v: U64) {
-		(p as *U64)[0] = v
+		mem.WriteUnaligned[U64](p as *U64, v)
 	}
 }
 
 @When(BuildTarget.ARCH != .X86_64 && BuildTarget.ARCH != .AArch64 && BuildTarget.ARCH != .Wasm32) {
+	// SAFETY: caller guarantees `p` points to at least 4 readable bytes.
 	@NoGC
 	@Unsafe
 	@Inline
@@ -330,6 +335,7 @@ fun HexU32(v: U32) -> String {
 		(p[0] as U32) | ((p[1] as U32) << 8u32) | ((p[2] as U32) << 16u32) | ((p[3] as U32) << 24u32)
 	}
 
+	// SAFETY: caller guarantees `p` points to at least 8 readable bytes.
 	@NoGC
 	@Unsafe
 	@Inline
@@ -339,6 +345,7 @@ fun HexU32(v: U32) -> String {
 		lo | (hi << 32u64)
 	}
 
+	// SAFETY: caller guarantees `p` points to at least 8 writable bytes.
 	@NoGC
 	@Unsafe
 	@Inline
@@ -432,12 +439,10 @@ fun PushLeU64(out: List[U8], v: U64) {
 
 /// Returns floor(log2(v)) for positive integer `v >= 1`.
 @NoGC
+@Inline
 fun HighBit(v: I64) -> I64 {
-	var x = v
-	var bit: I64 = 0
-	for x > 1 {
-		x = x >> 1
-		bit += 1
+	if v <= 1 {
+		return 0
 	}
-	bit
+	63 - bits.LeadingZeros64(v as U64)
 }

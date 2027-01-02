@@ -1,0 +1,476 @@
+//! Zero-allocation `@NoGC` sequence execution and fast SIMD copy kernels for RFC 8878 decompression.
+
+const SEQ_ERR_EOF: I64 = -1
+const SEQ_ERR_LIT_OOB: I64 = -2
+const SEQ_ERR_BLOCK_SIZE: I64 = -3
+const SEQ_ERR_LIMIT: I64 = -4
+const SEQ_ERR_OFFSET: I64 = -5
+const SEQ_ERR_TRAILING: I64 = -6
+
+struct SeqFastResult {
+	status: I64
+	outLen: I64
+	litPos: I64
+	rep1: I64
+	rep2: I64
+	rep3: I64
+	errVal: I64
+}
+
+// SAFETY: caller pins `dst` (capacity `outCap >= outLen + litLen`) and `litPtr` (length `litTotal >= litPos + litLen`);
+// wide 16-byte copy only runs when both `litPos + 16 <= litTotal` and `outLen + 16 <= outCap`.
+@NoGC
+@Unsafe
+@Inline
+fun ZstdCopyLiteralsFast(dst: *U8, outLen: I64, litPtr: *U8, litPos: I64, litLen: I64, outCap: I64, litTotal: I64) {
+	if litLen <= 0 {
+		return
+	}
+	if litLen <= 16 && litPos + 16 <= litTotal && outLen + 16 <= outCap {
+		simd.U8x16.Load(litPtr + litPos).Store(dst + outLen)
+		return
+	}
+	var c: I64 = 0
+	for c + 16 <= litLen {
+		simd.U8x16.Load(litPtr + litPos + c).Store(dst + outLen + c)
+		c += 16
+	}
+	if c + 8 <= litLen {
+		ZstdWriteU64Ptr(dst + outLen + c, ZstdReadU64LEPtr(litPtr + litPos + c))
+		c += 8
+	}
+	for c < litLen {
+		dst[outLen + c] = litPtr[litPos + c]
+		c += 1
+	}
+}
+
+// SAFETY: caller pins `dst` with `0 < offset <= outLen` and `outLen + matchLen <= outCap`;
+// 16-byte/8-byte copies require `offset >= width` so source and destination do not overlap, and
+// wild-copy overshoots are guarded by `outLen + matchLen + width <= outCap`.
+@NoGC
+@Unsafe
+@Inline
+fun ZstdCopyMatchFast(dst: *U8, outLen: I64, offset: I64, matchLen: I64, outCap: I64) {
+	let srcBase = outLen - offset
+	if offset >= 16 {
+		if outLen + matchLen + 16 <= outCap {
+			var c: I64 = 0
+			for c < matchLen {
+				simd.U8x16.Load(dst + srcBase + c).Store(dst + outLen + c)
+				c += 16
+			}
+		} else {
+			var c: I64 = 0
+			for c + 16 <= matchLen {
+				simd.U8x16.Load(dst + srcBase + c).Store(dst + outLen + c)
+				c += 16
+			}
+			if c + 8 <= matchLen {
+				ZstdWriteU64Ptr(dst + outLen + c, ZstdReadU64LEPtr(dst + srcBase + c))
+				c += 8
+			}
+			for c < matchLen {
+				dst[outLen + c] = dst[srcBase + c]
+				c += 1
+			}
+		}
+	} else if offset >= 8 {
+		if outLen + matchLen + 8 <= outCap {
+			var c: I64 = 0
+			for c < matchLen {
+				ZstdWriteU64Ptr(dst + outLen + c, ZstdReadU64LEPtr(dst + srcBase + c))
+				c += 8
+			}
+		} else {
+			var c: I64 = 0
+			for c + 8 <= matchLen {
+				ZstdWriteU64Ptr(dst + outLen + c, ZstdReadU64LEPtr(dst + srcBase + c))
+				c += 8
+			}
+			for c < matchLen {
+				dst[outLen + c] = dst[srcBase + c]
+				c += 1
+			}
+		}
+	} else if offset == 1 {
+		let b = dst[srcBase]
+		if matchLen >= 256 {
+			mem.Set(dst + outLen, b, matchLen)
+		} else if outLen + matchLen + 16 <= outCap {
+			let v = simd.U8x16.Splat(b)
+			var c: I64 = 0
+			for c < matchLen {
+				v.Store(dst + outLen + c)
+				c += 16
+			}
+		} else {
+			var c: I64 = 0
+			for c < matchLen {
+				dst[outLen + c] = b
+				c += 1
+			}
+		}
+	} else {
+		var c: I64 = 0
+		for c < matchLen {
+			dst[outLen + c] = dst[srcBase + c]
+			c += 1
+		}
+	}
+}
+
+// SAFETY: caller pins all buffer and FSE/code-table pointers via `fixed`, with `pStart < blockEnd`,
+// `litPtr` covering `0..litTotal`, `outPtr` covering `0..outCap`, and valid FSE tables sized `1<<accLog`;
+// every literal, match, and bitstream read/write is explicitly bounds-checked before dereference.
+@NoGC
+@Unsafe
+fun ExecuteSequencesFastKernel(
+	dataPtr: *U8,
+	pStart: I64,
+	blockEnd: I64,
+	numSeq: I64,
+	litPtr: *U8,
+	litTotal: I64,
+	outPtr: *U8,
+	outStart: I64,
+	outCap: I64,
+	blockStartOut: I64,
+	frameStartOut: I64,
+	windowSize: I64,
+	maxBlockSize: I64,
+	maxOutputBytes: I64,
+	rep1In: I64,
+	rep2In: I64,
+	rep3In: I64,
+	llAccLog: I64,
+	ofAccLog: I64,
+	mlAccLog: I64,
+	llSyms: *I64,
+	llNbs: *I64,
+	llBases: *I64,
+	ofSyms: *I64,
+	ofNbs: *I64,
+	ofBases: *I64,
+	mlSyms: *I64,
+	mlNbs: *I64,
+	mlBases: *I64,
+	llBaseTbl: *I64,
+	llExtraTbl: *I64,
+	mlBaseTbl: *I64,
+	mlExtraTbl: *I64,
+) -> SeqFastResult {
+	let lastByte = dataPtr[blockEnd - 1] as I64
+	let topBit = HighBit(lastByte)
+	var nextByte = blockEnd - 1
+	var bitBuf: U64 = (lastByte & (1 << topBit) - 1) as U64
+	var bufBits: I64 = topBit
+
+	var outLen = outStart
+	var litPos: I64 = 0
+	var rep1 = rep1In
+	var rep2 = rep2In
+	var rep3 = rep3In
+
+	// Initial refill
+	for bufBits <= 48 && nextByte > pStart {
+		nextByte -= 1
+		bitBuf = (bitBuf << 8u64) | (dataPtr[nextByte] as U64)
+		bufBits += 8
+	}
+
+	let initBits = llAccLog + ofAccLog + mlAccLog
+	if bufBits < initBits {
+		return SeqFastResult{
+			status: SEQ_ERR_EOF
+			outLen: outLen
+			litPos: litPos
+			rep1: rep1
+			rep2: rep2
+			rep3: rep3
+			errVal: 0
+		}
+	}
+	var llState: I64 = 0
+	if llAccLog > 0 {
+		bufBits -= llAccLog
+		llState = ((bitBuf >> (bufBits as U64)) & ((1 as U64) << (llAccLog as U64)) - 1u64) as I64
+	}
+	var ofState: I64 = 0
+	if ofAccLog > 0 {
+		bufBits -= ofAccLog
+		ofState = ((bitBuf >> (bufBits as U64)) & ((1 as U64) << (ofAccLog as U64)) - 1u64) as I64
+	}
+	var mlState: I64 = 0
+	if mlAccLog > 0 {
+		bufBits -= mlAccLog
+		mlState = ((bitBuf >> (bufBits as U64)) & ((1 as U64) << (mlAccLog as U64)) - 1u64) as I64
+	}
+
+	var seqIdx: I64 = 0
+	for seqIdx < numSeq {
+		let llCode = llSyms[llState]
+		let ofCode = ofSyms[ofState]
+		let mlCode = mlSyms[mlState]
+
+		// Refill for OF extra bits (up to 31 bits)
+		if bufBits < ofCode {
+			if nextByte >= pStart + 4 && bufBits <= 32 {
+				let w = ZstdReadU32LEPtr(dataPtr + nextByte - 4) as U64
+				bitBuf = (bitBuf << 32u64) | w
+				nextByte -= 4
+				bufBits += 32
+			} else {
+				for bufBits <= 48 && nextByte > pStart {
+					nextByte -= 1
+					bitBuf = (bitBuf << 8u64) | (dataPtr[nextByte] as U64)
+					bufBits += 8
+				}
+			}
+			if bufBits < ofCode {
+				return SeqFastResult{
+					status: SEQ_ERR_EOF
+					outLen: outLen
+					litPos: litPos
+					rep1: rep1
+					rep2: rep2
+					rep3: rep3
+					errVal: 0
+				}
+			}
+		}
+		var ofBitsVal: I64 = 0
+		if ofCode > 0 {
+			bufBits -= ofCode
+			ofBitsVal = ((bitBuf >> (bufBits as U64)) & ((1 as U64) << (ofCode as U64)) - 1u64) as I64
+		}
+		let offsetVal = (1 << ofCode) + ofBitsVal
+
+		// Refill for ML extra (up to 16) + LL extra (up to 16)
+		let mlEx = mlExtraTbl[mlCode]
+		let llEx = llExtraTbl[llCode]
+		let exNeed = mlEx + llEx
+		if bufBits < exNeed {
+			if nextByte >= pStart + 4 && bufBits <= 32 {
+				let w = ZstdReadU32LEPtr(dataPtr + nextByte - 4) as U64
+				bitBuf = (bitBuf << 32u64) | w
+				nextByte -= 4
+				bufBits += 32
+			} else {
+				for bufBits <= 48 && nextByte > pStart {
+					nextByte -= 1
+					bitBuf = (bitBuf << 8u64) | (dataPtr[nextByte] as U64)
+					bufBits += 8
+				}
+			}
+			if bufBits < exNeed {
+				return SeqFastResult{
+					status: SEQ_ERR_EOF
+					outLen: outLen
+					litPos: litPos
+					rep1: rep1
+					rep2: rep2
+					rep3: rep3
+					errVal: 0
+				}
+			}
+		}
+		var mlBitsVal: I64 = 0
+		if mlEx > 0 {
+			bufBits -= mlEx
+			mlBitsVal = ((bitBuf >> (bufBits as U64)) & ((1 as U64) << (mlEx as U64)) - 1u64) as I64
+		}
+		let matchLen = mlBaseTbl[mlCode] + mlBitsVal
+
+		var llBitsVal: I64 = 0
+		if llEx > 0 {
+			bufBits -= llEx
+			llBitsVal = ((bitBuf >> (bufBits as U64)) & ((1 as U64) << (llEx as U64)) - 1u64) as I64
+		}
+		let litLen = llBaseTbl[llCode] + llBitsVal
+
+		// Update FSE states for next sequence (RFC 8878 order: LL, ML, OF)
+		if seqIdx + 1 < numSeq {
+			let llNb = llNbs[llState]
+			let mlNb = mlNbs[mlState]
+			let ofNb = ofNbs[ofState]
+			let stNeed = llNb + mlNb + ofNb
+			if bufBits < stNeed {
+				if nextByte >= pStart + 4 && bufBits <= 32 {
+					let w = ZstdReadU32LEPtr(dataPtr + nextByte - 4) as U64
+					bitBuf = (bitBuf << 32u64) | w
+					nextByte -= 4
+					bufBits += 32
+				} else {
+					for bufBits <= 48 && nextByte > pStart {
+						nextByte -= 1
+						bitBuf = (bitBuf << 8u64) | (dataPtr[nextByte] as U64)
+						bufBits += 8
+					}
+				}
+				if bufBits < stNeed {
+					return SeqFastResult{
+						status: SEQ_ERR_EOF
+						outLen: outLen
+						litPos: litPos
+						rep1: rep1
+						rep2: rep2
+						rep3: rep3
+						errVal: 0
+					}
+				}
+			}
+			var llUpd: I64 = 0
+			if llNb > 0 {
+				bufBits -= llNb
+				llUpd = ((bitBuf >> (bufBits as U64)) & ((1 as U64) << (llNb as U64)) - 1u64) as I64
+			}
+			llState = llBases[llState] + llUpd
+
+			var mlUpd: I64 = 0
+			if mlNb > 0 {
+				bufBits -= mlNb
+				mlUpd = ((bitBuf >> (bufBits as U64)) & ((1 as U64) << (mlNb as U64)) - 1u64) as I64
+			}
+			mlState = mlBases[mlState] + mlUpd
+
+			var ofUpd: I64 = 0
+			if ofNb > 0 {
+				bufBits -= ofNb
+				ofUpd = ((bitBuf >> (bufBits as U64)) & ((1 as U64) << (ofNb as U64)) - 1u64) as I64
+			}
+			ofState = ofBases[ofState] + ofUpd
+		}
+
+		// Bounds & limit checks
+		if litPos + litLen > litTotal {
+			return SeqFastResult{
+				status: SEQ_ERR_LIT_OOB
+				outLen: outLen
+				litPos: litPos
+				rep1: rep1
+				rep2: rep2
+				rep3: rep3
+				errVal: litLen
+			}
+		}
+		let addLen = litLen + matchLen
+		let newBlockLen = outLen - blockStartOut + addLen
+		if newBlockLen > maxBlockSize {
+			return SeqFastResult{
+				status: SEQ_ERR_BLOCK_SIZE
+				outLen: outLen
+				litPos: litPos
+				rep1: rep1
+				rep2: rep2
+				rep3: rep3
+				errVal: newBlockLen
+			}
+		}
+		if addLen > maxOutputBytes - outLen {
+			return SeqFastResult{
+				status: SEQ_ERR_LIMIT
+				outLen: outLen
+				litPos: litPos
+				rep1: rep1
+				rep2: rep2
+				rep3: rep3
+				errVal: outLen + addLen
+			}
+		}
+
+		// Copy literals
+		ZstdCopyLiteralsFast(outPtr, outLen, litPtr, litPos, litLen, outCap, litTotal)
+		outLen += litLen
+		litPos += litLen
+
+		// Resolve repeat offset (RFC 8878 §3.1.1.5)
+		var offset: I64 = 0
+		if offsetVal > 3 {
+			offset = offsetVal - 3
+			rep3 = rep2
+			rep2 = rep1
+			rep1 = offset
+		} else if litLen > 0 {
+			if offsetVal == 1 {
+				offset = rep1
+			} else if offsetVal == 2 {
+				offset = rep2
+				rep2 = rep1
+				rep1 = offset
+			} else {
+				offset = rep3
+				rep3 = rep2
+				rep2 = rep1
+				rep1 = offset
+			}
+		} else {
+			if offsetVal == 1 {
+				offset = rep2
+				rep2 = rep1
+				rep1 = offset
+			} else if offsetVal == 2 {
+				offset = rep3
+				rep3 = rep2
+				rep2 = rep1
+				rep1 = offset
+			} else {
+				offset = rep1 - 1
+				if offset <= 0 {
+					return SeqFastResult{
+						status: SEQ_ERR_OFFSET
+						outLen: outLen
+						litPos: litPos
+						rep1: rep1
+						rep2: rep2
+						rep3: rep3
+						errVal: offset
+					}
+				}
+				rep3 = rep2
+				rep2 = rep1
+				rep1 = offset
+			}
+		}
+
+		let frameAvail = outLen - frameStartOut
+		if offset <= 0 || offset > frameAvail || offset > windowSize {
+			return SeqFastResult{
+				status: SEQ_ERR_OFFSET
+				outLen: outLen
+				litPos: litPos
+				rep1: rep1
+				rep2: rep2
+				rep3: rep3
+				errVal: offset
+			}
+		}
+
+		ZstdCopyMatchFast(outPtr, outLen, offset, matchLen, outCap)
+		outLen += matchLen
+		seqIdx += 1
+	}
+
+	let remBits = bufBits + (nextByte - pStart) * 8
+	if remBits != 0 {
+		return SeqFastResult{
+			status: SEQ_ERR_TRAILING
+			outLen: outLen
+			litPos: litPos
+			rep1: rep1
+			rep2: rep2
+			rep3: rep3
+			errVal: remBits
+		}
+	}
+
+	SeqFastResult{
+		status: 0
+		outLen: outLen
+		litPos: litPos
+		rep1: rep1
+		rep2: rep2
+		rep3: rep3
+		errVal: 0
+	}
+}

@@ -1,0 +1,231 @@
+//! Length-limited canonical Huffman tree construction for the RFC 8878 compressor.
+
+/// Min-heap push of Huffman node index `node` keyed by `weights[node]`.
+fun HuffmanHeapPush(heap: List[I64], weights: List[I64], node: I64) {
+	heap.Push(node)
+	var idx = heap.Len() - 1
+	for idx > 0 {
+		let parent = (idx - 1) / 2
+		if weights[heap[parent]] <= weights[heap[idx]] {
+			break
+		}
+		let tmp = heap[parent]
+		heap.Set(parent, heap[idx])
+		heap.Set(idx, tmp)
+		idx = parent
+	}
+}
+
+/// Min-heap pop returning the lightest Huffman node index.
+fun HuffmanHeapPop(heap: List[I64], weights: List[I64]) -> I64 {
+	let top = heap[0]
+	let last = match heap.Pop() {
+		.Some(v) => v
+		.None => panic "zstd: Huffman heap pop underflow"
+	}
+	if heap.Len() > 0 {
+		heap.Set(0, last)
+		var idx: I64 = 0
+		for true {
+			let l = idx * 2 + 1
+			if l >= heap.Len() {
+				break
+			}
+			let r = l + 1
+			var smallest = l
+			if r < heap.Len() && weights[heap[r]] < weights[heap[l]] {
+				smallest = r
+			}
+			if weights[heap[idx]] <= weights[heap[smallest]] {
+				break
+			}
+			let tmp = heap[idx]
+			heap.Set(idx, heap[smallest])
+			heap.Set(smallest, tmp)
+			idx = smallest
+		}
+	}
+	top
+}
+
+/// Builds canonical length-limited Huffman bit lengths (`<= maxBits`) via Kraft-adjusted heap tree,
+/// reusing the caller-supplied scratch lists in `s`.
+fun BuildLimitedBitLengthsInto(freqs: Array[I64, 256], maxSym: I64, maxBits: I64, s: HuffScratch) -> List[I64] {
+	let bitLens = s.bitLens
+	let activeSyms = s.activeSyms
+	bitLens.Clear()
+	activeSyms.Clear()
+	var i: I64 = 0
+	for i <= maxSym {
+		bitLens.Push(0)
+		if freqs[i] > 0 {
+			activeSyms.Push(i)
+		}
+		i += 1
+	}
+
+	let numActive = activeSyms.Len()
+	if numActive <= 1 {
+		if numActive == 1 {
+			bitLens[activeSyms[0]] = 1
+		}
+		return bitLens
+	}
+
+	// Build Huffman tree with a binary min-heap (O(n log n)) over active symbols
+	let nodeWeight = s.nodeWeight
+	let nodeLeft = s.nodeLeft
+	let nodeRight = s.nodeRight
+	let nodeSym = s.nodeSym
+	let heap = s.heap
+	nodeWeight.Clear()
+	nodeLeft.Clear()
+	nodeRight.Clear()
+	nodeSym.Clear()
+	heap.Clear()
+
+	i = 0
+	for i < numActive {
+		let sym = activeSyms[i]
+		nodeWeight.Push(freqs[sym])
+		nodeLeft.Push(-1)
+		nodeRight.Push(-1)
+		nodeSym.Push(sym)
+		HuffmanHeapPush(heap, nodeWeight, nodeWeight.Len() - 1)
+		i += 1
+	}
+
+	for heap.Len() > 1 {
+		let m1 = HuffmanHeapPop(heap, nodeWeight)
+		let m2 = HuffmanHeapPop(heap, nodeWeight)
+		nodeWeight.Push(nodeWeight[m1] + nodeWeight[m2])
+		nodeLeft.Push(m1)
+		nodeRight.Push(m2)
+		nodeSym.Push(-1)
+		HuffmanHeapPush(heap, nodeWeight, nodeWeight.Len() - 1)
+	}
+
+	// Compute depths iteratively from root
+	let root = heap[0]
+	let stackNode = s.stackNode
+	let stackDepth = s.stackDepth
+	stackNode.Clear()
+	stackDepth.Clear()
+	stackNode.Push(root)
+	stackDepth.Push(0)
+	for stackNode.Len() > 0 {
+		let last = stackNode.Len() - 1
+		let n = stackNode[last]
+		let d = stackDepth[last]
+		_ = stackNode.Pop()
+		_ = stackDepth.Pop()
+		if nodeSym[n] >= 0 {
+			bitLens[nodeSym[n]] = if d == 0 { 1 } else { d }
+		} else {
+			stackNode.Push(nodeLeft[n])
+			stackDepth.Push(d + 1)
+			stackNode.Push(nodeRight[n])
+			stackDepth.Push(d + 1)
+		}
+	}
+
+	// Clamp depths to maxBits and fix Kraft inequality (sum 2^(maxBits - len) == 2^maxBits)
+	var needsClamp = false
+	i = 0
+	for i < numActive {
+		let sym = activeSyms[i]
+		if bitLens[sym] > maxBits {
+			bitLens[sym] = maxBits
+			needsClamp = true
+		}
+		i += 1
+	}
+
+	if needsClamp {
+		let target = 1 << maxBits
+		var kraft: I64 = 0
+		i = 0
+		for i < numActive {
+			kraft += 1 << (maxBits - bitLens[activeSyms[i]])
+			i += 1
+		}
+
+		// While Kraft sum > target, lengthen the shortest code (preferring lower frequency)
+		for kraft > target {
+			var bestIdx: I64 = -1
+			var bestLen: I64 = maxBits
+			i = 0
+			for i < numActive {
+				let sym = activeSyms[i]
+				let l = bitLens[sym]
+				if l < maxBits {
+					if bestIdx < 0 || l < bestLen || (l == bestLen && freqs[sym] < freqs[activeSyms[bestIdx]]) {
+						bestIdx = i
+						bestLen = l
+					}
+				}
+				i += 1
+			}
+			if bestIdx < 0 {
+				break
+			}
+			let sym = activeSyms[bestIdx]
+			kraft -= 1 << (maxBits - bitLens[sym] - 1)
+			bitLens[sym] = bitLens[sym] + 1
+		}
+
+		// While Kraft sum < target, shorten a code whose gain fits in (target - kraft)
+		for kraft < target {
+			let gap = target - kraft
+			var bestIdx: I64 = -1
+			i = 0
+			for i < numActive {
+				let sym = activeSyms[i]
+				let l = bitLens[sym]
+				if l > 1 {
+					let gain = 1 << (maxBits - l)
+					if gain <= gap {
+						if bestIdx < 0 || freqs[sym] > freqs[activeSyms[bestIdx]] {
+							bestIdx = i
+						}
+					}
+				}
+				i += 1
+			}
+			if bestIdx < 0 {
+				break
+			}
+			let sym = activeSyms[bestIdx]
+			kraft += 1 << (maxBits - bitLens[sym])
+			bitLens[sym] = bitLens[sym] - 1
+		}
+	}
+
+	bitLens
+}
+
+/// Builds canonical length-limited Huffman bit lengths (`<= maxBits`) via Kraft-adjusted heap tree.
+fun BuildLimitedBitLengths(freqs: Array[I64, 256], maxSym: I64, maxBits: I64) -> List[I64] {
+	let treeCap = (maxSym + 1) * 2
+	let s = HuffScratch{
+		bitLens: List[I64].WithCapacity(maxSym + 1)
+		activeSyms: List[I64].WithCapacity(maxSym + 1)
+		nodeWeight: List[I64].WithCapacity(treeCap)
+		nodeLeft: List[I64].WithCapacity(treeCap)
+		nodeRight: List[I64].WithCapacity(treeCap)
+		nodeSym: List[I64].WithCapacity(treeCap)
+		heap: List[I64].WithCapacity(treeCap)
+		stackNode: List[I64].WithCapacity(treeCap)
+		stackDepth: List[I64].WithCapacity(treeCap)
+		weights: []
+		rankCount: []
+		rankCode: []
+		codes: []
+		payload: []
+		stream0: []
+		stream1: []
+		stream2: []
+		stream3: []
+	}
+	BuildLimitedBitLengthsInto(freqs, maxSym, maxBits, s)
+}

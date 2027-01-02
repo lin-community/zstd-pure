@@ -1,280 +1,4 @@
-//! RFC 8878 Finite State Entropy (FSE) tables, bitstream readers/writers, and sequence code tables.
-
-import std.sync
-
-// ============================================================================
-// Forward Bitstream Reader (LSB-first, used for FSE distribution headers)
-// ============================================================================
-
-struct ForwardBitReader {
-	data: Slice[U8]
-	start: I64
-	end: I64
-	bitPos: I64
-	totalBits: I64
-}
-
-def ForwardBitReader {
-	fun New(data: Slice[U8], start: I64, end: I64) -> ForwardBitReader {
-		ForwardBitReader{
-			data: data
-			start: start
-			end: end
-			bitPos: 0
-			totalBits: (end - start) * 8
-		}
-	}
-
-	fun PeekBits(self, n: I64) -> I64 {
-		if n <= 0 {
-			return 0
-		}
-		let avail = self.totalBits - self.bitPos
-		let take = if n < avail { n } else { avail }
-		if take <= 0 {
-			return 0
-		}
-		let byteIdx = self.start + self.bitPos / 8
-		let bitOff = (self.bitPos % 8) as U64
-		let needBytes = (self.bitPos % 8 + take + 7) / 8
-		var acc: U64 = 0 as U64
-		var loaded: I64 = 0
-		for loaded < needBytes && loaded < 8 {
-			acc = acc | ((self.data[byteIdx + loaded] as U64) << ((loaded * 8) as U64))
-			loaded += 1
-		}
-		let shifted = acc >> bitOff
-		let mask = if take >= 64 {
-			0xFFFFFFFFFFFFFFFF as U64
-		} else {
-			((1 as U64) << (take as U64)) - 1 as U64
-		}
-		(shifted & mask) as I64
-	}
-
-	fun Consume(var self, n: I64) -> Bool {
-		if self.bitPos + n > self.totalBits {
-			return false
-		}
-		self.bitPos += n
-		true
-	}
-
-	fun ReadBits(var self, n: I64) -> I64 ! ZstdError {
-		if self.bitPos + n > self.totalBits {
-			return .Err(.UnexpectedEof("FSE distribution header"))
-		}
-		let v = self.PeekBits(n)
-		self.bitPos += n
-		.Ok(v)
-	}
-
-	fun BytesConsumed(self) -> I64 {
-		(self.bitPos + 7) / 8
-	}
-}
-
-// ============================================================================
-// Backward Bitstream Reader (MSB-first after sentinel bit, RFC 8878 §4.1/§4.2)
-// ============================================================================
-
-struct BackwardBitReader {
-	data: Slice[U8]
-	start: I64
-	nextByte: I64
-	bitBuf: U64
-	bufBits: I64
-}
-
-def BackwardBitReader {
-	fun New(data: Slice[U8], start: I64, end: I64) -> BackwardBitReader ! ZstdError {
-		if end <= start {
-			return .Err(.UnexpectedEof("empty backward bitstream"))
-		}
-		let lastByte = data[end - 1] as I64
-		if lastByte == 0 {
-			return .Err(.CorruptSequences("backward bitstream missing sentinel bit"))
-		}
-		let topBit = HighBit(lastByte)
-		let initMask = (1 << topBit) - 1
-		let initBits = (lastByte & initMask) as U64
-		var r = BackwardBitReader{
-			data: data
-			start: start
-			nextByte: end - 1
-			bitBuf: initBits
-			bufBits: topBit
-		}
-		r.Refill()
-		.Ok(r)
-	}
-
-	fun Refill(var self) {
-		for self.bufBits <= 48 && self.nextByte > self.start {
-			self.nextByte -= 1
-			self.bitBuf = (self.bitBuf << (8 as U64)) | (self.data[self.nextByte] as U64)
-			self.bufBits += 8
-		}
-	}
-
-	fun BitsRemaining(self) -> I64 {
-		self.bufBits + (self.nextByte - self.start) * 8
-	}
-
-	fun ReadBits(var self, n: I64) -> I64 ! ZstdError {
-		if n == 0 {
-			return .Ok(0)
-		}
-		if self.bufBits < n {
-			self.Refill()
-		}
-		if self.bufBits < n {
-			return .Err(.UnexpectedEof("backward bitstream"))
-		}
-		let shift = (self.bufBits - n) as U64
-		let mask = ((1 as U64) << (n as U64)) - 1 as U64
-		let val = ((self.bitBuf >> shift) & mask) as I64
-		self.bufBits -= n
-		.Ok(val)
-	}
-
-	/// Peeks `n` bits (1..16) MSB-first, zero-padding on the LSB side when fewer than `n` bits remain.
-
-	fun PeekBitsZeroPadded(var self, n: I64) -> I64 {
-		if self.bufBits < n {
-			self.Refill()
-		}
-		if self.bufBits >= n {
-			let shift = (self.bufBits - n) as U64
-			let mask = ((1 as U64) << (n as U64)) - 1 as U64
-			((self.bitBuf >> shift) & mask) as I64
-		} else if self.bufBits == 0 {
-			0
-		} else {
-			let mask = ((1 as U64) << (self.bufBits as U64)) - 1 as U64
-			let pad = (n - self.bufBits) as U64
-			((self.bitBuf & mask) << pad) as I64
-		}
-	}
-
-	fun ConsumeBits(var self, n: I64) -> Bool {
-		if n == 0 {
-			return true
-		}
-		if self.bufBits < n {
-			self.Refill()
-		}
-		if self.bufBits < n {
-			return false
-		}
-		self.bufBits -= n
-		true
-	}
-}
-
-// ============================================================================
-// Backward Bitstream Writer (LSB-to-MSB with trailing sentinel 1 bit)
-// ============================================================================
-
-struct BackwardBitWriter {
-	out: List[U8]
-	bitBuf: U64
-	bufBits: I64
-}
-
-def BackwardBitWriter {
-	fun New() -> BackwardBitWriter {
-		BackwardBitWriter.NewWithCapacity(0)
-	}
-
-	fun NewWithCapacity(cap: I64) -> BackwardBitWriter {
-		let out = if cap > 0 {
-			List[U8].WithCapacity(cap)
-		} else {
-			List[U8].New()
-		}
-		BackwardBitWriter{ out: out; bitBuf: 0 as U64; bufBits: 0 }
-	}
-
-	fun NewReusing(buf: List[U8]) -> BackwardBitWriter {
-		buf.Clear()
-		BackwardBitWriter{ out: buf; bitBuf: 0 as U64; bufBits: 0 }
-	}
-
-	@Inline
-	fun WriteBits(var self, val: I64, n: I64) {
-		if n <= 0 {
-			return
-		}
-		let mask = ((1 as U64) << (n as U64)) - 1 as U64
-		let masked = (val as U64) & mask
-		self.bitBuf = self.bitBuf | (masked << (self.bufBits as U64))
-		self.bufBits += n
-		if self.bufBits >= 32 {
-			let w = self.bitBuf
-			self.out.Push((w & 0xFFu64) as U8)
-			self.out.Push(((w >> 8u64) & 0xFFu64) as U8)
-			self.out.Push(((w >> 16u64) & 0xFFu64) as U8)
-			self.out.Push(((w >> 24u64) & 0xFFu64) as U8)
-			self.bitBuf = w >> 32u64
-			self.bufBits -= 32
-		}
-	}
-
-	fun Finish(var self) -> List[U8] {
-		self.WriteBits(1, 1)
-		for self.bufBits >= 8 {
-			self.out.Push((self.bitBuf & 0xFFu64) as U8)
-			self.bitBuf = self.bitBuf >> 8u64
-			self.bufBits -= 8
-		}
-		if self.bufBits > 0 {
-			self.out.Push((self.bitBuf & (0xFF as U64)) as U8)
-			self.bitBuf = 0 as U64
-			self.bufBits = 0
-		}
-		self.out
-	}
-}
-
-// ============================================================================
-// Forward Bitstream Writer & Dynamic FSE Distribution Normalization / Encoding
-// ============================================================================
-
-struct ForwardBitWriter {
-	out: List[U8]
-	bitBuf: U64
-	bufBits: I64
-}
-
-def ForwardBitWriter {
-	fun New(out: List[U8]) -> ForwardBitWriter {
-		ForwardBitWriter{ out: out; bitBuf: 0 as U64; bufBits: 0 }
-	}
-
-	@Inline
-	fun WriteBits(var self, val: I64, n: I64) {
-		if n <= 0 {
-			return
-		}
-		let mask = ((1 as U64) << (n as U64)) - 1 as U64
-		self.bitBuf = self.bitBuf | (((val as U64) & mask) << (self.bufBits as U64))
-		self.bufBits += n
-		for self.bufBits >= 8 {
-			self.out.Push((self.bitBuf & 0xFFu64) as U8)
-			self.bitBuf = self.bitBuf >> 8u64
-			self.bufBits -= 8
-		}
-	}
-
-	fun Finish(var self) {
-		if self.bufBits > 0 {
-			self.out.Push((self.bitBuf & 0xFFu64) as U8)
-			self.bitBuf = 0 as U64
-			self.bufBits = 0
-		}
-	}
-}
+//! RFC 8878 Finite State Entropy (FSE) normalization, header coding, and decode/encode table builders.
 
 /// Normalizes raw symbol frequencies `counts[0..=maxSym]` (with sum `total > 0`) into
 /// RFC 8878 FSE normalized probabilities summing to `1 << tableLog` in `norm`.
@@ -460,9 +184,9 @@ struct FseEncTable {
 	isRle: Bool
 	rleSymbol: I64
 	firstState: List[I64]
-	prevState: List[I64]
-	emitBits: List[I64]
-	emitNbBits: List[I64]
+	prevState: List[U16]
+	emitBits: List[U16]
+	emitNbBits: List[U8]
 }
 
 fun BuildRleFseDecTable(symbol: I64) -> FseDecTable {
@@ -676,15 +400,24 @@ fun BuildFseEncTable(dec: FseDecTable, maxSymbol: I64) -> FseEncTable {
 		s += 1
 	}
 
-	let prevState = List[I64].WithCapacity(total)
-	let emitBits = List[I64].WithCapacity(total)
-	let emitNbBits = List[I64].WithCapacity(total)
-	var k: I64 = 0
-	for k < total {
-		prevState.Push(0)
-		emitBits.Push(0)
-		emitNbBits.Push(0)
-		k += 1
+	let prevState = List[U16].WithCapacity(total)
+	let emitBits = List[U16].WithCapacity(total)
+	let emitNbBits = List[U8].WithCapacity(total)
+	if total > 0 {
+		// SAFETY: WithCapacity(total) guarantees capacity >= total; mem.Set zeroes all elements before reading.
+		unsafe {
+			prevState.SetLen(total)
+			emitBits.SetLen(total)
+			emitNbBits.SetLen(total)
+		}
+		fixed (prevState, emitBits, emitNbBits) {
+			// SAFETY: all three lists are pinned by `fixed` with length `total <= cap`; byte counts match element sizes.
+			unsafe {
+				mem.Set(prevState.AsPtr() as *U8, 0u8, total * 2)
+				mem.Set(emitBits.AsPtr() as *U8, 0u8, total * 2)
+				mem.Set(emitNbBits.AsPtr(), 0u8, total)
+			}
+		}
 	}
 
 	var st: I64 = 0
@@ -698,12 +431,14 @@ fun BuildFseEncTable(dec: FseDecTable, maxSymbol: I64) -> FseEncTable {
 			let base = dec.baseline[st]
 			let span = 1 << nb
 			let rowOff = sym * tableSize
+			let stU16 = st as U16
+			let nbU8 = nb as U8
 			var v: I64 = 0
 			for v < span {
-				let nextSt = base + v
-				prevState[rowOff + nextSt] = st
-				emitBits[rowOff + nextSt] = v
-				emitNbBits[rowOff + nextSt] = nb
+				let idx = rowOff + base + v
+				prevState[idx] = stU16
+				emitBits[idx] = v as U16
+				emitNbBits[idx] = nbU8
 				v += 1
 			}
 		}
@@ -721,99 +456,4 @@ fun BuildFseEncTable(dec: FseDecTable, maxSymbol: I64) -> FseEncTable {
 		emitBits: emitBits
 		emitNbBits: emitNbBits
 	}
-}
-
-// ============================================================================
-// RFC 8878 §3.1.1.3.2.2 Predefined Default FSE Distributions
-// ============================================================================
-
-const PREDEFINED_LL_NORM: Slice[I64] = [
-	4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1,
-	-1, -1, -1, -1,
-]
-
-const PREDEFINED_ML_NORM: Slice[I64] = [
-	1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-	1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1,
-]
-
-const PREDEFINED_OF_NORM: Slice[I64] = [
-	1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1,
-]
-
-const LL_BASE_TABLE: Slice[I64] = [
-	0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32, 40, 48, 64,
-	128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536,
-]
-
-const LL_EXTRA_TABLE: Slice[I64] = [
-	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11,
-	12, 13, 14, 15, 16,
-]
-
-const ML_BASE_TABLE: Slice[I64] = [
-	3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
-	29, 30, 31, 32, 33, 34, 35, 37, 39, 41, 43, 47, 51, 59, 67, 83, 99, 131, 259, 515, 1027, 2051,
-	4099, 8195, 16387, 32771, 65539,
-]
-
-const ML_EXTRA_TABLE: Slice[I64] = [
-	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-	1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
-]
-
-fun PredefinedLlDecTable() -> FseDecTable {
-	ZstdStaticTablesGet().llDec
-}
-
-fun PredefinedMlDecTable() -> FseDecTable {
-	ZstdStaticTablesGet().mlDec
-}
-
-fun PredefinedOfDecTable() -> FseDecTable {
-	ZstdStaticTablesGet().ofDec
-}
-
-fun PredefinedLlEncTable() -> FseEncTable {
-	ZstdStaticTablesGet().llEnc
-}
-
-fun PredefinedMlEncTable() -> FseEncTable {
-	ZstdStaticTablesGet().mlEnc
-}
-
-fun PredefinedOfEncTable() -> FseEncTable {
-	ZstdStaticTablesGet().ofEnc
-}
-
-// ============================================================================
-// RFC 8878 §3.1.1.3.2.1.1 Literals Length & Match Length Code Tables
-// ============================================================================
-
-fun LlBaseTable() -> Slice[I64] {
-	ZstdStaticTablesGet().llBase
-}
-
-fun LlExtraBitsTable() -> Slice[I64] {
-	ZstdStaticTablesGet().llExtra
-}
-
-fun MlBaseTable() -> Slice[I64] {
-	ZstdStaticTablesGet().mlBase
-}
-
-fun MlExtraBitsTable() -> Slice[I64] {
-	ZstdStaticTablesGet().mlExtra
-}
-
-fun PredefinedLlNorm() -> Slice[I64] {
-	PREDEFINED_LL_NORM
-}
-
-fun PredefinedMlNorm() -> Slice[I64] {
-	PREDEFINED_ML_NORM
-}
-
-fun PredefinedOfNorm() -> Slice[I64] {
-	PREDEFINED_OF_NORM
 }

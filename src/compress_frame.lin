@@ -305,18 +305,47 @@ pub fun CompressSliceWithOptions(data: Slice[U8], opts: CompressOptions) -> List
 	let hashMask = tables.hashMask
 	let prevMask = tables.prevMask
 
-	let literals = List[U8].WithCapacity(if n < MAX_BLOCK_SIZE {
+	let maxBlk = if n < MAX_BLOCK_SIZE {
 		n
 	} else {
 		MAX_BLOCK_SIZE
-	})
-	let seqLl = List[I64].WithCapacity(4096)
-	let seqMl = List[I64].WithCapacity(4096)
-	let seqOfVal = List[I64].WithCapacity(4096)
-	let seqs = List[EncodedSeq].WithCapacity(4096)
-	let seqStreamBuf = List[U8].WithCapacity(8192)
-	let huff = HuffScratch.New()
-	let blkBuf = List[U8].WithCapacity(65536)
+	}
+	let rawSeqCap = maxBlk / 3 + 1
+	let seqCap = if level == 0 || n < 16 {
+		0
+	} else if rawSeqCap < 16 {
+		16
+	} else if rawSeqCap > 4096 {
+		4096
+	} else {
+		rawSeqCap
+	}
+	let streamCap = if level == 0 || n < 16 {
+		0
+	} else if maxBlk < 64 {
+		64
+	} else if maxBlk > 8192 {
+		8192
+	} else {
+		maxBlk
+	}
+	let blkCap = if level == 0 || n < 16 {
+		0
+	} else if maxBlk < 64 {
+		64
+	} else if maxBlk > 65536 {
+		65536
+	} else {
+		maxBlk
+	}
+	let literals = List[U8].WithCapacity(if level == 0 || n < 16 { 0 } else { maxBlk })
+	let seqLl = List[I64].WithCapacity(seqCap)
+	let seqMl = List[I64].WithCapacity(seqCap)
+	let seqOfVal = List[I64].WithCapacity(seqCap)
+	let seqs = List[EncodedSeq].WithCapacity(seqCap)
+	let seqStreamBuf = List[U8].WithCapacity(streamCap)
+	var huffOpt: ?HuffScratch = .None
+	let blkBuf = List[U8].WithCapacity(blkCap)
 
 	var reps = RepOffsets{ rep1: 1; rep2: 4; rep3: 8 }
 
@@ -373,7 +402,7 @@ pub fun CompressSliceWithOptions(data: Slice[U8], opts: CompressOptions) -> List
 			WriteRawOrRleLiteralsHeader(blkBuf, 1, literals.Len())
 			blkBuf.Push(literals[0])
 		} else {
-			let huffRes = TryEncodeHuffmanLiteralsInto(literals, huff)
+			let huffRes = TryEncodeHuffmanLiteralsLazy(literals, maxBlk, var huffOpt)
 			if huffRes.0 {
 				WriteCompressedLiteralsHeader(blkBuf, literals.Len(), huffRes.1.Len(), huffRes.2)
 				AppendSlice(blkBuf, huffRes.1, 0, huffRes.1.Len())
